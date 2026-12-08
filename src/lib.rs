@@ -2,6 +2,9 @@
 
 pub mod extraction;
 pub mod gui;
+pub mod hyper;
+pub mod hyper_doc;
+pub mod simd;
 pub mod incremental;
 mod pattern;
 pub mod product;
