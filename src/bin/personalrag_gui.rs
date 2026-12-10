@@ -82,6 +82,8 @@ fn main() {
 #[cfg(windows)]
 mod windows_ui {
     use super::GuiArgs;
+    use personalrag_v2::windows_watch::WatchEvent;
+    use personalrag_v2::windows_watch::live::DirectoryChangesWatcher;
     use personalrag_v2::gui::{
         GuiContentMode, GuiFileScope, GuiIndexStatus, GuiResultRow, GuiSearchRequest,
         GuiSearchResponse, GuiSearchSession, format_file_size, format_modified_ns_utc,
@@ -146,6 +148,7 @@ mod windows_ui {
     const WM_SETFONT: Uint = 0x0030;
     const WM_APP_SEARCH_DONE: Uint = 0x8001;
     const WM_APP_RELOAD_DONE: Uint = 0x8002;
+    const WM_APP_DELTA_APPLIED: Uint = 0x8003;
 
     const EN_CHANGE: u16 = 0x0300;
     const BN_CLICKED: u16 = 0;
@@ -192,7 +195,7 @@ mod windows_ui {
     const ID_RELOAD: usize = 1011;
     const ID_MORE: usize = 1014;
     const SEARCH_TIMER: usize = 1;
-    const SEARCH_DEBOUNCE_MS: Uint = 140;
+    const SEARCH_DEBOUNCE_MS: Uint = 10;
 
     #[repr(C)]
     struct Point {
@@ -385,12 +388,14 @@ mod windows_ui {
     enum WorkerCommand {
         Search(u64, GuiSearchRequest),
         Reload(u64),
+        ApplyWatchEvents(Vec<WatchEvent>),
         Quit,
     }
 
     enum WorkerResponse {
         Search(u64, Result<GuiSearchResponse, String>),
         Reload(u64, Result<GuiIndexStatus, String>),
+        DeltaApplied(GuiIndexStatus),
     }
 
     struct AppState {
@@ -414,6 +419,7 @@ mod windows_ui {
         max_files: usize,
         rows: Vec<GuiResultRow>,
         index_status: GuiIndexStatus,
+        _watcher: Option<DirectoryChangesWatcher>,
     }
 
     pub fn run(args: GuiArgs) -> Result<(), String> {
@@ -438,7 +444,7 @@ mod windows_ui {
                 return Err(last_error("GetModuleHandleW"));
             }
             let class_name = wide("PersonalRagV2GuiWindow");
-            let title = wide("PersonalRag V2 — Local Universal Grep");
+            let title = wide("PersonalRag V3.2 — Hyper SIMD + Live Delta");
             let class = WndClassExW {
                 cb_size: mem::size_of::<WndClassExW>() as Uint,
                 style: 0,
@@ -634,6 +640,24 @@ mod windows_ui {
                         Err(error) => unsafe {
                             set_text(state.status, &format!("Reload failed: {error}"))
                         },
+                    }
+                }
+                0
+            }
+            WM_APP_DELTA_APPLIED => {
+                let response = unsafe { Box::from_raw(l_param as *mut WorkerResponse) };
+                if let Some(state) = unsafe { state_mut(hwnd) }
+                    && let WorkerResponse::DeltaApplied(status) = *response
+                {
+                    state.index_status = status;
+                    let has_query = unsafe {
+                        GetWindowTextLengthW(state.file_edit) > 0
+                            || GetWindowTextLengthW(state.content_edit) > 0
+                    };
+                    if has_query {
+                        unsafe { submit_search(hwnd, state) };
+                    } else {
+                        unsafe { update_idle_status(state) };
                     }
                 }
                 0
@@ -861,6 +885,11 @@ mod windows_ui {
         }
 
         let (sender, receiver) = mpsc::channel::<WorkerCommand>();
+        let watch_sender = sender.clone();
+        let watcher = DirectoryChangesWatcher::start(&index_status.root, move |events| {
+            let _ = watch_sender.send(WorkerCommand::ApplyWatchEvents(events));
+        })
+        .ok();
         let worker_hwnd = hwnd as usize;
         thread::spawn(move || worker_loop(worker_hwnd as Hwnd, session, receiver));
 
@@ -885,13 +914,22 @@ mod windows_ui {
             max_files: personalrag_v2::gui::GUI_FIRST_BATCH_FILES,
             rows: Vec::new(),
             index_status,
+            _watcher: watcher,
         };
         unsafe { update_idle_status(&state) };
         Ok(state)
     }
 
     fn worker_loop(hwnd: Hwnd, mut session: GuiSearchSession, receiver: Receiver<WorkerCommand>) {
-        while let Ok(command) = receiver.recv() {
+        let mut pending: Option<WorkerCommand> = None;
+        loop {
+            let command = match pending.take() {
+                Some(cmd) => cmd,
+                None => match receiver.recv() {
+                    Ok(cmd) => cmd,
+                    Err(_) => break,
+                },
+            };
             match command {
                 WorkerCommand::Search(request_id, request) => {
                     let result = session.search(&request).map_err(|error| error.to_string());
@@ -908,6 +946,24 @@ mod windows_ui {
                         WM_APP_RELOAD_DONE,
                         WorkerResponse::Reload(request_id, result),
                     );
+                }
+                WorkerCommand::ApplyWatchEvents(mut batch) => {
+                    while let Ok(next_cmd) = receiver.try_recv() {
+                        match next_cmd {
+                            WorkerCommand::ApplyWatchEvents(more) => batch.extend(more),
+                            other => {
+                                pending = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    if let Ok(true) = session.apply_watch_events(&batch) {
+                        post_worker_response(
+                            hwnd,
+                            WM_APP_DELTA_APPLIED,
+                            WorkerResponse::DeltaApplied(session.status()),
+                        );
+                    }
                 }
                 WorkerCommand::Quit => break,
             }
@@ -985,14 +1041,19 @@ mod windows_ui {
             Ok(response) => {
                 state.rows = response.rows;
                 unsafe { fill_results(state) };
-                let elapsed = response.stats.elapsed.as_secs_f64() * 1000.0;
+                let elapsed_us = response.stats.elapsed.as_secs_f64() * 1_000_000.0;
+                let time_str = if elapsed_us < 1000.0 {
+                    format!("{:.0} us", elapsed_us)
+                } else {
+                    format!("{:.2} ms", elapsed_us / 1000.0)
+                };
                 unsafe {
                     set_text(
                         state.status,
                         &format!(
-                            "{} files · {:.1} ms · limit {} · bundle {} · metadata {} · delta {}",
+                            "{} files · {} · limit {} · gen {} · indexed {} · delta {}",
                             response.stats.returned_files,
-                            elapsed,
+                            time_str,
                             state.max_files,
                             response.stats.bundle_generation,
                             state.index_status.metadata_records,
