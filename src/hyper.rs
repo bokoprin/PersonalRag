@@ -1,6 +1,6 @@
 //! PersonalRag V3.2 HyperEngine (`PRV3HYP1` + `PRV3DEL1`):
 //! - Ultra-fast single-pass parallel index builder (SIMD ASCII lowercasing, L1/L2 bitsets, zero HashSets).
-//! - Ultra-compact zero-copy `mmap` persistent index strictly capped <= 0.30% of source bytes.
+//! - Zero-copy `mmap` persistent index capped at 0.30% of source bytes or the required layout size.
 //! - Multi-block parallel SIMD verification (`std::thread::scope` + AVX-512BW/AVX2 + atomic early-stop).
 //! - Live & durable delta overlay (`PRV3DEL1`) for create / modify / rename / delete without base rebuild.
 //! - Native in-process DOCX/XLSX/PPTX/PDF support with zero disk-bloat + bounded RAM cache.
@@ -29,10 +29,12 @@ pub const HYPER_DELTA_MAGIC: &[u8; 8] = b"PRV3DEL1";
 pub const HYPER_INDEX_VERSION: u32 = 4;
 pub const HYPER_SEMANTIC_ID: u32 = 0x0003_0001;
 pub const HYPER_BLOCK_TARGET_BYTES: usize = 1024 * 1024; // 1 MiB logical blocks
-/// Hard cap: 0.28% of selected source bytes (strictly below 0.30%).
-const HYPER_MAX_RATIO_NUM: u128 = 9;
-const HYPER_MAX_RATIO_DEN: u128 = 10_000;
+// Leave room below the hard limit for the delta overlay.
+const HYPER_ANCHOR_TARGET_NUM: u128 = 9;
+const HYPER_HARD_LIMIT_NUM: u128 = 30;
+const HYPER_RATIO_DEN: u128 = 10_000;
 const HEADER_BYTES: usize = 80;
+const CHECKSUM_BYTES: usize = size_of::<u64>();
 const INLINE_DF1_FLAG: u64 = 1_u64 << 23;
 const VALUE_MASK_23: u64 = (1_u64 << 23) - 1;
 const SUB_SHIFT: usize = 13; // 8 KiB sub-chunks
@@ -1234,7 +1236,8 @@ fn ingest_span_bytes(
     total_nl
 }
 
-/// Builds and atomically publishes a `PRV3HYP1` index file strictly <= 0.30% of source bytes.
+/// Builds and atomically publishes a `PRV3HYP1` index. If the layout required
+/// for searching exceeds 0.30% of source bytes, it is published without anchors.
 pub fn build_and_publish_hyper(
     root: impl AsRef<Path>,
     store_dir: impl AsRef<Path>,
@@ -1598,17 +1601,18 @@ pub fn build_and_publish_hyper(
     }
 
     let align8 = |n: usize| (n + 7) & !7;
-    let fixed_bytes = HEADER_BYTES
+    let required_bytes = HEADER_BYTES
         + align8(catalog_buf.len())
         + align8(block_map_buf.len())
         + unigram_rows.len() * 8
         + 10_240
         + bigram_rows.len() * 8
-        + bloom.len() * 8;
+        + bloom.len() * 8
+        + CHECKSUM_BYTES;
 
-    let max_total_bytes = ((selected_source_bytes as u128 * HYPER_MAX_RATIO_NUM)
-        / HYPER_MAX_RATIO_DEN) as usize;
-    let anchor_budget = max_total_bytes.saturating_sub(fixed_bytes);
+    let anchor_target_bytes = ((selected_source_bytes as u128 * HYPER_ANCHOR_TARGET_NUM)
+        / HYPER_RATIO_DEN) as usize;
+    let anchor_budget = anchor_target_bytes.saturating_sub(required_bytes);
 
     let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); MAX_RARE_DF as usize + 1];
     for &g3 in &observed_q3 {
@@ -1620,9 +1624,9 @@ pub fn build_and_publish_hyper(
 
     let mut selected_q3: FxHashMap<u32, Vec<(u32, u8)>> = FxHashMap::default();
     let mut used_anchor_bytes = 0_usize;
-    'select: for df in 1..=MAX_RARE_DF as usize {
+    'select: for (df, bucket) in buckets.iter().enumerate().skip(1) {
         let est_cost = if df == 1 { 8 } else { 8 + 1 + df * 3 };
-        for &g3 in &buckets[df] {
+        for &g3 in bucket {
             if used_anchor_bytes + est_cost > anchor_budget {
                 break 'select;
             }
@@ -1673,8 +1677,7 @@ pub fn build_and_publish_hyper(
     }
     anchor_entries.sort_unstable();
 
-    let mut out =
-        Vec::with_capacity(fixed_bytes + anchor_entries.len() * 8 + postings_buf.len() + 8);
+    let mut out = Vec::with_capacity(required_bytes + anchor_entries.len() * 8 + postings_buf.len());
     out.resize(HEADER_BYTES, 0);
 
     let catalog_offset = out.len();
@@ -1735,23 +1738,13 @@ pub fn build_and_publish_hyper(
     out.extend_from_slice(&crc.to_le_bytes());
 
     let total_index_bytes = out.len() as u64;
-    let index_ratio = ratio(total_index_bytes, selected_source_bytes);
-    // The V3.2 layout carries a size floor independent of corpus content:
-    // header + 256 unigram rows + dense bigram dictionary + bloom filter.
-    // Enforce the 0.30% hard gate only when the corpus budget can actually
-    // cover that floor; below it the limit is mathematically unreachable and
-    // failing closed would reject valid indexes (e.g. ~4 MiB corpora whose
-    // floor alone is ~0.4%).
-    let layout_floor_bytes = HEADER_BYTES as u64
-        + (256 * words_per_bitmap * 8) as u64
-        + 10_240
-        + (bloom.len() as u64) * 8;
-    let gate_budget_bytes = (selected_source_bytes as f64 * 0.003) as u64;
-    if selected_source_bytes >= 4 * 1024 * 1024
-        && gate_budget_bytes >= layout_floor_bytes
-        && index_ratio > 0.003
-    {
-        return Err(HyperError::CapacityExceeded(index_ratio));
+    let hard_limit_bytes =
+        (u128::from(selected_source_bytes) * HYPER_HARD_LIMIT_NUM / HYPER_RATIO_DEN) as u64;
+    if total_index_bytes > hard_limit_bytes.max(required_bytes as u64) {
+        return Err(HyperError::CapacityExceeded(ratio(
+            total_index_bytes,
+            selected_source_bytes,
+        )));
     }
 
     let tmp_path = store_dir.join("hyper.prv3.tmp");

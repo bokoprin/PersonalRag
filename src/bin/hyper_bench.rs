@@ -67,24 +67,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ms(load_time),
     );
 
-    // Mirror the builder's floor-aware capacity gate: the 0.30% hard limit is
-    // only enforceable once the corpus budget covers the fixed index-layout
-    // floor (header 80 + 256 unigram rows + dense bigram dictionary 10,240 +
-    // bloom). Below that the builder does not fail closed, so the bench must
-    // not either; report the ratio instead.
-    let bench_wpb = cap.block_count.div_ceil(64).max(1);
-    let layout_floor_bytes = (80 + 256 * bench_wpb * 8 + 10_240 + cap.bloom_bytes) as u64;
-    let gate_budget_bytes = (cap.selected_source_bytes as f64 * 0.003) as u64;
-    if gate_budget_bytes >= layout_floor_bytes {
-        assert!(
-            cap.index_source_ratio() <= 0.003,
-            "V3.2 index ratio {:.6}% exceeded 0.30% hard limit!",
-            cap.index_source_ratio() * 100.0
-        );
-    } else {
+    let hard_limit_bytes = u128::from(cap.selected_source_bytes) * 30 / 10_000;
+    let required_bytes = u128::from(cap.total_index_bytes) - cap.anchor_section_bytes as u128;
+    let required_layout_exceeds_limit = required_bytes > hard_limit_bytes;
+    assert!(u128::from(cap.total_index_bytes) <= hard_limit_bytes.max(required_bytes));
+    if required_layout_exceeds_limit {
         eprintln!(
-            "note: corpus budget {} B < layout floor {} B; 0.30% limit not enforceable (ratio {:.6}%)",
-            gate_budget_bytes, layout_floor_bytes, cap.index_source_ratio() * 100.0
+            "note: required index layout is {required_bytes} B; the 0.30% budget is {hard_limit_bytes} B",
         );
     }
 
@@ -282,7 +271,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let combined_bytes = v3.total_index_bytes() + delta_bytes as u64;
     let combined_ratio = combined_bytes as f64 / v3.selected_source_bytes() as f64;
     assert!(
-        combined_ratio <= 0.003,
+        required_layout_exceeds_limit || u128::from(combined_bytes) <= hard_limit_bytes,
         "Base + Delta ratio {:.6}% exceeded 0.30% cap!",
         combined_ratio * 100.0
     );
@@ -300,7 +289,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(new_doc_rel)
     );
     println!(
-        "  save_delta:    {:.1} us ({} B) | load_delta: {:.1} us | base+delta={:.6}% (<=0.30% OK)",
+        "  save_delta:    {:.1} us ({} B) | load_delta: {:.1} us | base+delta={:.6}%",
         us(save_dt),
         delta_bytes,
         us(load_delta_dt),
@@ -347,6 +336,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rec2.deleted,
     );
 
-    println!("\nALL V3.2 PARALLEL SIMD / DELTA OVERLAY / INCREMENTAL / OFFICE / PDF / <=0.30% CHECKS PASSED!");
+    println!("\nALL V3.2 PARALLEL SIMD / DELTA OVERLAY / INCREMENTAL / OFFICE / PDF / CAPACITY CHECKS PASSED!");
     Ok(())
 }
