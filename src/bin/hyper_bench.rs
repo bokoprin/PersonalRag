@@ -19,7 +19,10 @@ fn us(d: Duration) -> f64 {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let root = PathBuf::from(args.next().ok_or("usage: hyper_bench ROOT STORE_V3 [REPEATS]")?);
+    let root = PathBuf::from(
+        args.next()
+            .ok_or("usage: hyper_bench ROOT STORE_V3 [REPEATS]")?,
+    );
     let store_v3 = PathBuf::from(args.next().ok_or("missing STORE_V3")?);
     let repeats: usize = args
         .next()
@@ -37,7 +40,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    println!("Active SIMD ISA: {} | Threads: {}", simd::active_isa(), threads);
+    println!(
+        "Active SIMD ISA: {} | Threads: {}",
+        simd::active_isa(),
+        threads
+    );
 
     if store_v3.exists() {
         std::fs::remove_dir_all(&store_v3)?;
@@ -110,7 +117,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("\n--- Multi-Block Parallel SIMD Verification (std::thread::scope) ---");
-    for query in ["UNIQUE_V2_SENTINEL", "lorem", "fn ", "nonexistent_multi_block_check"] {
+    for query in [
+        "UNIQUE_V2_SENTINEL",
+        "lorem",
+        "fn ",
+        "nonexistent_multi_block_check",
+    ] {
         let warm = v3.search_all(query, false)?;
         let mut samples = Vec::with_capacity(repeats.min(11));
         for _ in 0..repeats.min(11) {
@@ -168,7 +180,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n--- Keystroke-by-Keystroke Incremental Search Simulation ---");
     let mut session = IncrementalSearchSession::new(&v3, false, 50);
     for seq in [
-        vec!["U", "UN", "UNI", "UNIQ", "UNIQU", "UNIQUE", "UNIQUE_V2", "UNIQUE", "UNIQ"],
+        vec![
+            "U",
+            "UN",
+            "UNI",
+            "UNIQ",
+            "UNIQU",
+            "UNIQUE",
+            "UNIQUE_V2",
+            "UNIQUE",
+            "UNIQ",
+        ],
         vec!["D", "DO", "DOC", "DOCX", "DOCX_UNIQUE"],
         vec!["日", "日本", "日本語"],
         vec!["P", "PD", "PDF", "PDF_UNIQUE"],
@@ -213,7 +235,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(hit_create.hits[0].file_id, created_id);
     // Also verify IncrementalSearchSession sees the live overlay immediately (generation invalidated)
     let inc_create = session.update_query("DELTA_CREATE_NEEDLE")?;
-    assert_eq!(inc_create.hits.len(), 1, "incremental session missed delta create");
+    assert_eq!(
+        inc_create.hits.len(),
+        1,
+        "incremental session missed delta create"
+    );
     println!(
         "  apply_create:  {:.1} us | search_hits={} | inc_hits={} ({:.1} us)",
         us(create_dt),
@@ -232,7 +258,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mod_dt = t0.elapsed();
     let hit_old = v3.search_first_batch("DELTA_CREATE_NEEDLE_2026", false)?;
     let hit_new = v3.search_first_batch("DELTA_MODIFY_NEEDLE_9090", false)?;
-    assert_eq!(hit_old.hits.len(), 0, "stale create needle still matched after modify");
+    assert_eq!(
+        hit_old.hits.len(),
+        0,
+        "stale create needle still matched after modify"
+    );
     assert_eq!(hit_new.hits.len(), 1, "modified needle missing");
     assert_eq!(hit_new.hits[0].file_id, mod_id);
     println!(
@@ -285,7 +315,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(reloaded_mod.hits.len(), 1, "reloaded delta modify missing");
     assert_eq!(reloaded_ren.hits.len(), 1, "reloaded delta rename missing");
     assert_eq!(
-        v3_reloaded.resolve_path(reloaded_ren.hits[0].file_id).as_deref(),
+        v3_reloaded
+            .resolve_path(reloaded_ren.hits[0].file_id)
+            .as_deref(),
         Some(new_doc_rel)
     );
     println!(
@@ -317,13 +349,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 6) reconcile_dir (automatic diff scan)
     let rel_rec = Path::new("_v32_delta_tmp/reconcile_auto.txt");
     let abs_rec = root.join(rel_rec);
-    std::fs::write(&abs_rec, "Auto reconcile needle: RECONCILE_AUTO_NEEDLE_5555\n")?;
+    std::fs::write(
+        &abs_rec,
+        "Auto reconcile needle: RECONCILE_AUTO_NEEDLE_5555\n",
+    )?;
     let t0 = Instant::now();
     let rec1 = v3.reconcile_dir()?;
     let rec1_dt = t0.elapsed();
     assert_eq!(rec1.created, 1, "reconcile_dir did not detect created file");
     let hit_rec = v3.search_first_batch("RECONCILE_AUTO_NEEDLE_5555", false)?;
-    assert_eq!(hit_rec.hits.len(), 1, "reconcile_dir created file not searchable");
+    assert_eq!(
+        hit_rec.hits.len(),
+        1,
+        "reconcile_dir created file not searchable"
+    );
 
     std::fs::remove_dir_all(&tmp_dir)?;
     let rec2 = v3.reconcile_dir()?;
@@ -336,6 +375,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rec2.deleted,
     );
 
-    println!("\nALL V3.2 PARALLEL SIMD / DELTA OVERLAY / INCREMENTAL / OFFICE / PDF / CAPACITY CHECKS PASSED!");
+    println!(
+        "\nALL V3.2 PARALLEL SIMD / DELTA OVERLAY / INCREMENTAL / OFFICE / PDF / CAPACITY CHECKS PASSED!"
+    );
     Ok(())
 }

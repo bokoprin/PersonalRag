@@ -7,7 +7,6 @@ publish = false
 
 [dependencies]
 encoding_rs = "0.8.35"
-rusqlite = { version = "0.38.0", features = ["bundled"] }
 
 [lib]
 name = "personalrag_v2"
@@ -33,3 +32,4 @@ all = "warn"
 
 [profile.release]
 codegen-units = 1
+lto = "thin"

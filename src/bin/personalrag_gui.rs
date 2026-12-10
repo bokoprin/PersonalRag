@@ -1031,7 +1031,8 @@ mod windows_ui {
                         if index.is_none() {
                             index = Some(ContentIndex::open(&search_store)?);
                         }
-                        let index = index.as_ref().expect("search connection");
+                        let index = index.as_mut().expect("search connection");
+                        index.refresh()?;
                         if query.content_query.is_empty() {
                             index.search_names(&query, regex, whole_word)
                         } else {

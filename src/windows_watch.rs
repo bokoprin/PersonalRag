@@ -325,12 +325,7 @@ pub mod live {
 mod tests {
     use super::*;
 
-    fn push_notify_record(
-        out: &mut Vec<u8>,
-        action: u32,
-        name_utf16: &str,
-        has_next: bool,
-    ) {
+    fn push_notify_record(out: &mut Vec<u8>, action: u32, name_utf16: &str, has_next: bool) {
         let wide: Vec<u16> = name_utf16.encode_utf16().collect();
         let name_bytes = (wide.len() * 2) as u32;
         let raw_len = 12 + name_bytes as usize;

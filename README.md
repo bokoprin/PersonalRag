@@ -87,6 +87,8 @@ The initial scan runs in the background and makes results available as it progre
 
 Pass `--root` to replace C: with a designated starting folder. `--store` selects the index and folder settings directory. `PERSONALRAG_ROOT` and `PERSONALRAG_STORE` can supply these paths.
 
+The desktop index now uses `content-index-v4.prv4cnt1`. On the first launch after updating from the SQLite-based version, PersonalRag rebuilds the index in the background using the saved folder settings. The previous SQLite file is retained. Results appear as new snapshots are published.
+
 Step 6 itself remains frozen. Step 7 stabilization adds product wiring around it without changing Step 1–5 durable identities.
 
 ## Step 7 product lifecycle

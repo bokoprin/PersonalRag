@@ -1,5 +1,6 @@
 use personalrag_v2::content_index::{ContentIndex, ContentProgress, ContentSource};
 use personalrag_v2::extraction::ExtractorConfig;
+use personalrag_v2::governor::BackgroundPriorityGuard;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -39,12 +40,13 @@ pub(super) fn scan_content(
     publish: &impl Fn(String, bool),
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let _bg_prio = BackgroundPriorityGuard::enter();
     let mut extra = folders(store)?;
     extra.retain(|path| path.is_absolute() && path != root);
     let mut pending = extra;
     pending.push(root.to_path_buf());
     let mut visited = HashSet::new();
-    let mut index = ContentIndex::open(store)?;
+    let mut index = ContentIndex::open_for_scan(store)?;
     let generation = index.begin_scan()?;
     let mut progress = ContentProgress::default();
     let mut directory_errors = 0;
@@ -112,9 +114,10 @@ pub(super) fn scan_content(
                 progress.visited += result.visited;
                 progress.skipped += result.skipped;
                 batch.clear();
-                if last_ui.elapsed() >= Duration::from_secs(2) {
-                    let refresh = last_refresh
-                        .is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(15));
+                let due =
+                    last_refresh.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(60));
+                let refresh = due && index.publish_checkpoint(generation)?;
+                if refresh || last_ui.elapsed() >= Duration::from_secs(2) {
                     publish(
                         format!(
                             "Indexing: {} entries checked · {} unreadable files or folders",
@@ -124,7 +127,7 @@ pub(super) fn scan_content(
                         refresh,
                     );
                     last_ui = Instant::now();
-                    if refresh {
+                    if due {
                         last_refresh = Some(last_ui);
                     }
                 }

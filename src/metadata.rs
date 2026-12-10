@@ -279,8 +279,26 @@ impl MetadataBloom {
     }
 }
 
+fn build_q2_presence<'a>(texts: impl Iterator<Item = &'a [u8]>) -> Box<[u64; 1024]> {
+    let mut bits = Box::new([0_u64; 1024]);
+    for bytes in texts {
+        for w in bytes.windows(2) {
+            let idx = ((w[0] as usize) << 8) | (w[1] as usize);
+            bits[idx >> 6] |= 1_u64 << (idx & 63);
+        }
+    }
+    bits
+}
+
+#[inline]
+fn q2_contains(bits: &[u64; 1024], b0: u8, b1: u8) -> bool {
+    let idx = ((b0 as usize) << 8) | (b1 as usize);
+    (bits[idx >> 6] & (1_u64 << (idx & 63))) != 0
+}
+
 #[derive(Clone, Debug)]
 struct MetadataFieldIndex {
+    q2_presence: Box<[u64; 1024]>,
     q3_presence: AdaptiveGlobalPresence,
     q3_anchors: MetadataCompressedAnchors,
     q45_bloom: MetadataBloom,
@@ -691,6 +709,29 @@ impl MetadataIndex {
         let filename_index =
             MetadataFieldIndex::deserialize(&bytes[filename_offset..path_index_offset])?;
         let path_index = MetadataFieldIndex::deserialize(&bytes[path_index_offset..])?;
+        let mut fname_q2 = Box::new([0_u64; 1024]);
+        let mut path_q2 = Box::new([0_u64; 1024]);
+        for rec in &records {
+            if let Some(fname) = rec.path.file_name().and_then(|v| v.to_str()) {
+                let f = crate::fold_for_index(fname.as_bytes());
+                for w in f.windows(2) {
+                    let idx = ((w[0] as usize) << 8) | (w[1] as usize);
+                    fname_q2[idx >> 6] |= 1_u64 << (idx & 63);
+                }
+            }
+            if let Some(p) = rec.path.to_str() {
+                let canonical = canonicalize_separators(p);
+                let f = crate::fold_for_index(canonical.as_bytes());
+                for w in f.windows(2) {
+                    let idx = ((w[0] as usize) << 8) | (w[1] as usize);
+                    path_q2[idx >> 6] |= 1_u64 << (idx & 63);
+                }
+            }
+        }
+        let mut filename_index = filename_index;
+        let mut path_index = path_index;
+        filename_index.q2_presence = fname_q2;
+        path_index.q2_presence = path_q2;
         Ok(Self {
             records,
             filename_index,
@@ -751,6 +792,7 @@ fn metadata_text_matches(
     }
 }
 
+#[inline]
 fn contains_metadata_fast(
     haystack: &[u8],
     needle: &[u8],
@@ -763,9 +805,16 @@ fn contains_metadata_fast(
     if needle.len() > haystack.len() {
         return false;
     }
+    if !path_mode {
+        return if case_sensitive {
+            crate::simd::memmem_cs(haystack, needle).is_some()
+        } else {
+            crate::simd::memmem_ascii_ci(haystack, needle).is_some()
+        };
+    }
     haystack.windows(needle.len()).any(|window| {
         window.iter().zip(needle).all(|(left, right)| {
-            if path_mode && matches!((*left, *right), (b'\\', b'/') | (b'/', b'/')) {
+            if matches!((*left, *right), (b'\\', b'/') | (b'/', b'/')) {
                 return true;
             }
             if case_sensitive {
@@ -894,7 +943,9 @@ impl MetadataFieldIndex {
         }
         let q3_anchors = MetadataCompressedAnchors::from_postings(q3_postings, q3_budget);
         let q45_anchors = MetadataCompressedAnchors::from_postings(q45_postings, q45_budget);
+        let q2_presence = build_q2_presence(strings.iter().flatten().copied());
         Self {
+            q2_presence,
             q3_presence,
             q3_anchors,
             q45_bloom,
@@ -903,6 +954,12 @@ impl MetadataFieldIndex {
     }
 
     fn best_candidates(&self, query: &[u8]) -> CandidateChoice {
+        if query.len() == 2 {
+            if !q2_contains(&self.q2_presence, query[0], query[1]) {
+                return CandidateChoice::Absent;
+            }
+            return CandidateChoice::All;
+        }
         if query.len() < 3 {
             return CandidateChoice::All;
         }
@@ -980,6 +1037,7 @@ impl MetadataFieldIndex {
             return Err(MetadataError::InvalidFormat("field trailing bytes"));
         }
         Ok(Self {
+            q2_presence: Box::new([u64::MAX; 1024]),
             q3_presence,
             q3_anchors,
             q45_bloom: MetadataBloom { words, bit_count },

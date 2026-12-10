@@ -75,6 +75,20 @@ impl RegexPattern {
     }
 
     pub(crate) fn find_starts(&self, raw: &[u8]) -> Vec<u32> {
+        if let Some(lit) = self.mandatory_literal.as_deref()
+            && !lit.is_empty()
+            && crate::simd::is_all_ascii(raw)
+            && crate::simd::is_all_ascii(lit)
+        {
+            let found = if self.case_sensitive {
+                crate::simd::memmem_cs(raw, lit).is_some()
+            } else {
+                crate::simd::memmem_ascii_ci(raw, lit).is_some()
+            };
+            if !found {
+                return Vec::new();
+            }
+        }
         let Some(normalized) = normalize_utf8(raw, self.case_sensitive) else {
             return Vec::new();
         };

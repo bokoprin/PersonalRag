@@ -1,7 +1,5 @@
 use crate::extraction::{ExtractorConfig, is_extractable_document};
-use crate::hyper::{
-    HyperFileInfo, HyperIndex, OwnedIncrementalState, build_and_publish_hyper,
-};
+use crate::hyper::{HyperFileInfo, HyperIndex, OwnedIncrementalState, build_and_publish_hyper};
 use crate::incremental::load_bundle;
 use crate::metadata::MetadataFileKind;
 use crate::windows_watch::WatchEvent;
@@ -263,7 +261,11 @@ impl GuiSearchSession {
         if events.iter().any(|e| matches!(e, WatchEvent::RescanNeeded)) {
             return self.reconcile_changes();
         }
-        let store_rel = self.store.strip_prefix(&self.root).ok().map(Path::to_path_buf);
+        let store_rel = self
+            .store
+            .strip_prefix(&self.root)
+            .ok()
+            .map(Path::to_path_buf);
         let mut any_changed = false;
 
         for event in events {

@@ -422,7 +422,25 @@ impl PersistentIndex {
         let mut snippets_per_file = HashMap::<u32, usize>::new();
         let mut matched_locations_seen = 0_usize;
         let normalized_query = normalize_str(query, case_sensitive);
-        let matcher = ExactMatcher::new(normalized_query.bytes());
+        let needle_bytes = normalized_query.bytes();
+        let needle_ascii = crate::simd::is_all_ascii(needle_bytes);
+        let needle_exact_utf8 = !needle_bytes.is_empty()
+            && std::str::from_utf8(needle_bytes).is_ok_and(|s| {
+                s.chars().all(|c| {
+                    matches!(
+                        c as u32,
+                        0x20..=0x40
+                            | 0x5B..=0x60
+                            | 0x7B..=0x7E
+                            | 0x3000..=0x303F
+                            | 0x3041..=0x3096
+                            | 0x30A1..=0x30FA
+                            | 0x4E00..=0x9FFF
+                            | 0x3400..=0x4DBF
+                    )
+                })
+            });
+        let matcher = ExactMatcher::new(needle_bytes);
         let mut stop = query.is_empty();
         let mut open_files = HashMap::<u32, File>::new();
         let mut metadata_validated = HashSet::<u32>::new();
@@ -444,75 +462,172 @@ impl PersistentIndex {
                 let relative_path = override_path.map(PathBuf::as_path).unwrap_or(&entry.path);
                 let bytes = self.read_span_bytes(span, relative_path, &mut open_files)?;
                 verification_bytes = verification_bytes.saturating_add(bytes.len() as u64);
+                // Whole-span SIMD fast reject before line splitting
+                let raw_exact_utf8 = needle_exact_utf8
+                    && std::str::from_utf8(&bytes).is_ok_and(|text| {
+                        crate::unicode::is_byte_preserving_fast_path(text, case_sensitive)
+                    });
+                if raw_exact_utf8 {
+                    if crate::simd::memmem_cs(&bytes, needle_bytes).is_none() {
+                        continue;
+                    }
+                } else if needle_ascii && crate::simd::is_all_ascii(&bytes) {
+                    let found = if case_sensitive {
+                        crate::simd::memmem_cs(&bytes, needle_bytes).is_some()
+                    } else {
+                        crate::simd::memmem_ascii_ci(&bytes, needle_bytes).is_some()
+                    };
+                    if !found {
+                        continue;
+                    }
+                }
                 let mut line_number = span.start_line;
                 let mut line_start = 0_usize;
                 let mut lines_seen = 0_u32;
-                for line_end_with_lf in bytes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, byte)| (*byte == b'\n').then_some(index + 1))
-                    .chain(std::iter::once(bytes.len()))
-                {
-                    if lines_seen >= span.line_count || line_end_with_lf < line_start {
-                        break;
-                    }
-                    let mut content_end = if line_end_with_lf > line_start
-                        && bytes.get(line_end_with_lf - 1) == Some(&b'\n')
-                    {
+                while lines_seen < span.line_count && line_start <= bytes.len() {
+                    let (line_end_with_lf, has_lf) =
+                        match crate::simd::memchr(&bytes[line_start..], b'\n') {
+                            Some(rel) => (line_start + rel + 1, true),
+                            None => (bytes.len(), false),
+                        };
+                    let mut content_end = if has_lf {
                         line_end_with_lf - 1
                     } else {
                         line_end_with_lf
                     };
-                    if content_end > line_start && bytes.get(content_end - 1) == Some(&b'\r') {
+                    if content_end > line_start && bytes[content_end - 1] == b'\r' {
                         content_end -= 1;
                     }
                     let raw_line = &bytes[line_start..content_end];
-                    let normalized = normalize_utf8(raw_line, case_sensitive);
-                    let fallback_folded;
-                    let haystack = if let Some(normalized) = normalized.as_ref() {
-                        normalized.bytes()
-                    } else if case_sensitive {
-                        raw_line
+                    let line_is_ascii = crate::simd::is_all_ascii(raw_line);
+                    if line_is_ascii {
+                        if needle_ascii
+                            && raw_line.len() >= needle_bytes.len()
+                            && !needle_bytes.is_empty()
+                        {
+                            let mut pos = 0_usize;
+                            while pos + needle_bytes.len() <= raw_line.len() {
+                                let rel = if case_sensitive {
+                                    crate::simd::memmem_cs(&raw_line[pos..], needle_bytes)
+                                } else {
+                                    crate::simd::memmem_ascii_ci(&raw_line[pos..], needle_bytes)
+                                };
+                                let Some(rel) = rel else {
+                                    break;
+                                };
+                                let original_position = (pos + rel) as u32;
+                                pos = pos + rel + 1;
+                                matched_locations_seen = matched_locations_seen.saturating_add(1);
+                                let assembly_started = Instant::now();
+                                seen_files.insert(span.file_id);
+                                let snippet_count =
+                                    snippets_per_file.entry(span.file_id).or_default();
+                                let may_store = limits.is_none_or(|value| {
+                                    *snippet_count < value.max_snippets_per_file
+                                });
+                                if may_store {
+                                    hits.push(SearchHit {
+                                        file_id: span.file_id,
+                                        line_number,
+                                        byte_offset_in_line: original_position,
+                                    });
+                                    *snippet_count += 1;
+                                }
+                                if let Some(value) = limits {
+                                    stop = seen_files.len() >= value.max_files
+                                        || matched_locations_seen >= value.max_matches_seen;
+                                }
+                                assembly_time += assembly_started.elapsed();
+                                if stop {
+                                    break 'blocks;
+                                }
+                            }
+                        }
+                    } else if raw_exact_utf8 {
+                        if raw_line.len() >= needle_bytes.len() {
+                            let mut pos = 0_usize;
+                            while pos + needle_bytes.len() <= raw_line.len() {
+                                let Some(rel) =
+                                    crate::simd::memmem_cs(&raw_line[pos..], needle_bytes)
+                                else {
+                                    break;
+                                };
+                                let original_position = (pos + rel) as u32;
+                                pos = pos + rel + 1;
+                                matched_locations_seen = matched_locations_seen.saturating_add(1);
+                                let assembly_started = Instant::now();
+                                seen_files.insert(span.file_id);
+                                let snippet_count =
+                                    snippets_per_file.entry(span.file_id).or_default();
+                                let may_store = limits.is_none_or(|value| {
+                                    *snippet_count < value.max_snippets_per_file
+                                });
+                                if may_store {
+                                    hits.push(SearchHit {
+                                        file_id: span.file_id,
+                                        line_number,
+                                        byte_offset_in_line: original_position,
+                                    });
+                                    *snippet_count += 1;
+                                }
+                                if let Some(value) = limits {
+                                    stop = seen_files.len() >= value.max_files
+                                        || matched_locations_seen >= value.max_matches_seen;
+                                }
+                                assembly_time += assembly_started.elapsed();
+                                if stop {
+                                    break 'blocks;
+                                }
+                            }
+                        }
                     } else {
-                        fallback_folded = fold_ascii(raw_line);
-                        &fallback_folded
-                    };
-                    let mut last_original_position = None::<u32>;
-                    for position in matcher.find_all(haystack) {
-                        let original_position = normalized
-                            .as_ref()
-                            .map(|value| value.origin_at(position))
-                            .unwrap_or(position as u32);
-                        if last_original_position == Some(original_position) {
-                            continue;
-                        }
-                        last_original_position = Some(original_position);
-                        matched_locations_seen = matched_locations_seen.saturating_add(1);
-                        let assembly_started = Instant::now();
-                        seen_files.insert(span.file_id);
-                        let snippet_count = snippets_per_file.entry(span.file_id).or_default();
-                        let may_store =
-                            limits.is_none_or(|value| *snippet_count < value.max_snippets_per_file);
-                        if may_store {
-                            hits.push(SearchHit {
-                                file_id: span.file_id,
-                                line_number,
-                                byte_offset_in_line: original_position,
-                            });
-                            *snippet_count += 1;
-                        }
-                        if let Some(value) = limits {
-                            stop = seen_files.len() >= value.max_files
-                                || matched_locations_seen >= value.max_matches_seen;
-                        }
-                        assembly_time += assembly_started.elapsed();
-                        if stop {
-                            break 'blocks;
+                        let normalized = normalize_utf8(raw_line, case_sensitive);
+                        let fallback_folded;
+                        let haystack = if let Some(normalized) = normalized.as_ref() {
+                            normalized.bytes()
+                        } else if case_sensitive {
+                            raw_line
+                        } else {
+                            fallback_folded = fold_ascii(raw_line);
+                            &fallback_folded
+                        };
+                        let mut last_original_position = None::<u32>;
+                        for position in matcher.find_all(haystack) {
+                            let original_position = normalized
+                                .as_ref()
+                                .map(|value| value.origin_at(position))
+                                .unwrap_or(position as u32);
+                            if last_original_position == Some(original_position) {
+                                continue;
+                            }
+                            last_original_position = Some(original_position);
+                            matched_locations_seen = matched_locations_seen.saturating_add(1);
+                            let assembly_started = Instant::now();
+                            seen_files.insert(span.file_id);
+                            let snippet_count = snippets_per_file.entry(span.file_id).or_default();
+                            let may_store = limits
+                                .is_none_or(|value| *snippet_count < value.max_snippets_per_file);
+                            if may_store {
+                                hits.push(SearchHit {
+                                    file_id: span.file_id,
+                                    line_number,
+                                    byte_offset_in_line: original_position,
+                                });
+                                *snippet_count += 1;
+                            }
+                            if let Some(value) = limits {
+                                stop = seen_files.len() >= value.max_files
+                                    || matched_locations_seen >= value.max_matches_seen;
+                            }
+                            assembly_time += assembly_started.elapsed();
+                            if stop {
+                                break 'blocks;
+                            }
                         }
                     }
                     lines_seen = lines_seen.saturating_add(1);
                     line_number = line_number.saturating_add(1);
-                    if line_end_with_lf == bytes.len() {
+                    if !has_lf || line_end_with_lf == bytes.len() {
                         break;
                     }
                     line_start = line_end_with_lf;

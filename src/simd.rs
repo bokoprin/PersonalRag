@@ -146,7 +146,10 @@ unsafe fn memchr_avx512(haystack: &[u8], needle: u8) -> Option<usize> {
         }
         i += 64;
     }
-    haystack[i..].iter().position(|&b| b == needle).map(|p| i + p)
+    haystack[i..]
+        .iter()
+        .position(|&b| b == needle)
+        .map(|p| i + p)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -166,7 +169,10 @@ unsafe fn memchr_avx2(haystack: &[u8], needle: u8) -> Option<usize> {
         }
         i += 32;
     }
-    haystack[i..].iter().position(|&b| b == needle).map(|p| i + p)
+    haystack[i..]
+        .iter()
+        .position(|&b| b == needle)
+        .map(|p| i + p)
 }
 
 /// Reverse SIMD `memrchr`.
@@ -367,7 +373,10 @@ unsafe fn memmem_cs_avx512(haystack: &[u8], needle: &[u8]) -> Option<usize> {
             while m0 != 0 {
                 let bit = m0.trailing_zeros() as usize;
                 let pos = i + bit;
-                if nlen == 2 || (nlen == 3 && haystack[pos + 1] == needle[1]) || (nlen >= 4 && &haystack[pos + 1..pos + last_idx] == &needle[1..last_idx]) {
+                if nlen == 2
+                    || (nlen == 3 && haystack[pos + 1] == needle[1])
+                    || (nlen >= 4 && &haystack[pos + 1..pos + last_idx] == &needle[1..last_idx])
+                {
                     return Some(pos);
                 }
                 m0 &= m0 - 1;
@@ -375,7 +384,10 @@ unsafe fn memmem_cs_avx512(haystack: &[u8], needle: &[u8]) -> Option<usize> {
             while m1 != 0 {
                 let bit = m1.trailing_zeros() as usize;
                 let pos = i + 64 + bit;
-                if nlen == 2 || (nlen == 3 && haystack[pos + 1] == needle[1]) || (nlen >= 4 && &haystack[pos + 1..pos + last_idx] == &needle[1..last_idx]) {
+                if nlen == 2
+                    || (nlen == 3 && haystack[pos + 1] == needle[1])
+                    || (nlen >= 4 && &haystack[pos + 1..pos + last_idx] == &needle[1..last_idx])
+                {
                     return Some(pos);
                 }
                 m1 &= m1 - 1;
@@ -387,12 +399,15 @@ unsafe fn memmem_cs_avx512(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         // SAFETY: `i + 64 <= limit` implies `i + last_idx + 64 <= haystack.len()`.
         let block_first = unsafe { _mm512_loadu_si512(ptr.add(i) as *const __m512i) };
         let block_last = unsafe { _mm512_loadu_si512(ptr.add(i + last_idx) as *const __m512i) };
-        let mut mask =
-            _mm512_cmpeq_epi8_mask(block_first, first_v) & _mm512_cmpeq_epi8_mask(block_last, last_v);
+        let mut mask = _mm512_cmpeq_epi8_mask(block_first, first_v)
+            & _mm512_cmpeq_epi8_mask(block_last, last_v);
         while mask != 0 {
             let bit = mask.trailing_zeros() as usize;
             let pos = i + bit;
-            if nlen == 2 || (nlen == 3 && haystack[pos + 1] == needle[1]) || (nlen >= 4 && &haystack[pos + 1..pos + last_idx] == &needle[1..last_idx]) {
+            if nlen == 2
+                || (nlen == 3 && haystack[pos + 1] == needle[1])
+                || (nlen >= 4 && &haystack[pos + 1..pos + last_idx] == &needle[1..last_idx])
+            {
                 return Some(pos);
             }
             mask &= mask - 1;
@@ -424,7 +439,10 @@ unsafe fn memmem_cs_avx2(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         while mask != 0 {
             let bit = mask.trailing_zeros() as usize;
             let pos = i + bit;
-            if nlen == 2 || (nlen == 3 && haystack[pos + 1] == needle[1]) || (nlen >= 4 && &haystack[pos + 1..pos + last_idx] == &needle[1..last_idx]) {
+            if nlen == 2
+                || (nlen == 3 && haystack[pos + 1] == needle[1])
+                || (nlen >= 4 && &haystack[pos + 1..pos + last_idx] == &needle[1..last_idx])
+            {
                 return Some(pos);
             }
             mask &= mask - 1;
@@ -886,7 +904,14 @@ unsafe fn memmem_ascii_ci_avx512(haystack: &[u8], needle_lower: &[u8]) -> Option
             while m0 != 0 {
                 let bit = m0.trailing_zeros() as usize;
                 let pos = i + bit;
-                if nlen == 2 || (nlen == 3 && haystack[pos + 1].to_ascii_lowercase() == needle_lower[1]) || (nlen >= 4 && eq_ascii_ci(&haystack[pos + 1..pos + last_idx], &needle_lower[1..last_idx])) {
+                if nlen == 2
+                    || (nlen == 3 && haystack[pos + 1].to_ascii_lowercase() == needle_lower[1])
+                    || (nlen >= 4
+                        && eq_ascii_ci(
+                            &haystack[pos + 1..pos + last_idx],
+                            &needle_lower[1..last_idx],
+                        ))
+                {
                     return Some(pos);
                 }
                 m0 &= m0 - 1;
@@ -894,7 +919,14 @@ unsafe fn memmem_ascii_ci_avx512(haystack: &[u8], needle_lower: &[u8]) -> Option
             while m1 != 0 {
                 let bit = m1.trailing_zeros() as usize;
                 let pos = i + 64 + bit;
-                if nlen == 2 || (nlen == 3 && haystack[pos + 1].to_ascii_lowercase() == needle_lower[1]) || (nlen >= 4 && eq_ascii_ci(&haystack[pos + 1..pos + last_idx], &needle_lower[1..last_idx])) {
+                if nlen == 2
+                    || (nlen == 3 && haystack[pos + 1].to_ascii_lowercase() == needle_lower[1])
+                    || (nlen >= 4
+                        && eq_ascii_ci(
+                            &haystack[pos + 1..pos + last_idx],
+                            &needle_lower[1..last_idx],
+                        ))
+                {
                     return Some(pos);
                 }
                 m1 &= m1 - 1;
@@ -916,7 +948,14 @@ unsafe fn memmem_ascii_ci_avx512(haystack: &[u8], needle_lower: &[u8]) -> Option
         while mask != 0 {
             let bit = mask.trailing_zeros() as usize;
             let pos = i + bit;
-            if nlen == 2 || (nlen == 3 && haystack[pos + 1].to_ascii_lowercase() == needle_lower[1]) || (nlen >= 4 && eq_ascii_ci(&haystack[pos + 1..pos + last_idx], &needle_lower[1..last_idx])) {
+            if nlen == 2
+                || (nlen == 3 && haystack[pos + 1].to_ascii_lowercase() == needle_lower[1])
+                || (nlen >= 4
+                    && eq_ascii_ci(
+                        &haystack[pos + 1..pos + last_idx],
+                        &needle_lower[1..last_idx],
+                    ))
+            {
                 return Some(pos);
             }
             mask &= mask - 1;
@@ -959,7 +998,14 @@ unsafe fn memmem_ascii_ci_avx2(haystack: &[u8], needle_lower: &[u8]) -> Option<u
         while mask != 0 {
             let bit = mask.trailing_zeros() as usize;
             let pos = i + bit;
-            if nlen == 2 || (nlen == 3 && haystack[pos + 1].to_ascii_lowercase() == needle_lower[1]) || (nlen >= 4 && eq_ascii_ci(&haystack[pos + 1..pos + last_idx], &needle_lower[1..last_idx])) {
+            if nlen == 2
+                || (nlen == 3 && haystack[pos + 1].to_ascii_lowercase() == needle_lower[1])
+                || (nlen >= 4
+                    && eq_ascii_ci(
+                        &haystack[pos + 1..pos + last_idx],
+                        &needle_lower[1..last_idx],
+                    ))
+            {
                 return Some(pos);
             }
             mask &= mask - 1;
@@ -1276,7 +1322,14 @@ unsafe fn scan_matches_ascii_ci_avx512<F>(
         while match_mask != 0 {
             let bit = match_mask.trailing_zeros() as usize;
             let pos = i + bit;
-            if nlen <= 2 || (nlen == 3 && haystack[pos + 1].to_ascii_lowercase() == m) || (nlen >= 4 && eq_ascii_ci(&haystack[pos + 1..pos + last_idx], &needle_lower[1..last_idx])) {
+            if nlen <= 2
+                || (nlen == 3 && haystack[pos + 1].to_ascii_lowercase() == m)
+                || (nlen >= 4
+                    && eq_ascii_ci(
+                        &haystack[pos + 1..pos + last_idx],
+                        &needle_lower[1..last_idx],
+                    ))
+            {
                 let before_nl = nl_mask & ((1_u64 << bit) - 1);
                 let hit_line = line_no + before_nl.count_ones();
                 let hit_line_start = if before_nl != 0 {
@@ -1347,8 +1400,7 @@ unsafe fn scan_matches_ascii_ci_avx2<F>(
             }
             match_mask &= _mm256_movemask_epi8(_mm256_cmpeq_epi8(bl, last_v)) as u32;
             if match_mask != 0 && has_mid {
-                let mut bm =
-                    unsafe { _mm256_loadu_si256(ptr.add(i + mid_idx) as *const __m256i) };
+                let mut bm = unsafe { _mm256_loadu_si256(ptr.add(i + mid_idx) as *const __m256i) };
                 if m_alpha {
                     bm = _mm256_or_si256(bm, mask20);
                 }
@@ -1358,7 +1410,12 @@ unsafe fn scan_matches_ascii_ci_avx2<F>(
         while match_mask != 0 {
             let bit = match_mask.trailing_zeros() as usize;
             let pos = i + bit;
-            if nlen <= 3 || eq_ascii_ci(&haystack[pos + 1..pos + last_idx], &needle_lower[1..last_idx]) {
+            if nlen <= 3
+                || eq_ascii_ci(
+                    &haystack[pos + 1..pos + last_idx],
+                    &needle_lower[1..last_idx],
+                )
+            {
                 let before_nl = nl_mask & ((1_u32 << bit) - 1);
                 let hit_line = line_no + before_nl.count_ones();
                 let hit_line_start = if before_nl != 0 {

@@ -1,14 +1,15 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
-pub mod extraction;
-pub mod gui;
 pub mod content_index;
+pub mod extraction;
+pub mod governor;
+pub mod gui;
 pub mod hyper;
 pub mod hyper_doc;
-pub mod simd;
 pub mod incremental;
 mod pattern;
 pub mod product;
+pub mod simd;
 mod unicode;
 mod unicode_tables;
 pub mod usn;

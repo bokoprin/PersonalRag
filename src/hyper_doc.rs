@@ -221,7 +221,10 @@ impl HuffTable {
             first = (first + count) << 1;
             code <<= 1;
         }
-        Err(io::Error::new(io::ErrorKind::InvalidData, "invalid huff code"))
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid huff code",
+        ))
     }
 }
 
@@ -339,10 +342,7 @@ pub fn inflate_raw(input: &[u8], expected_size: usize) -> io::Result<Vec<u8>> {
                             + br.read_bits(LEN_EXTRA[lidx] as u32)? as usize;
                         let dsym = dist_table.decode(&mut br)? as usize;
                         if dsym >= 30 {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "bad dist sym",
-                            ));
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad dist sym"));
                         }
                         let dist = DIST_BASE[dsym] as usize
                             + br.read_bits(DIST_EXTRA[dsym] as u32)? as usize;
@@ -387,7 +387,10 @@ fn inflate_zlib(input: &[u8]) -> io::Result<Vec<u8>> {
     let cmf = input[0];
     let flg = input[1];
     if (cmf & 0x0F) != 8 || (((cmf as u16) * 256 + flg as u16) % 31) != 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad zlib header"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad zlib header",
+        ));
     }
     let start = if (flg & 0x20) != 0 { 6 } else { 2 };
     if start >= input.len() {
@@ -474,14 +477,20 @@ fn parse_zip_directory(data: &[u8]) -> io::Result<Vec<ZipEntry<'_>>> {
 fn read_zip_entry(data: &[u8], entry: &ZipEntry<'_>) -> io::Result<Vec<u8>> {
     let off = entry.local_header_offset;
     if off + 30 > data.len() || &data[off..off + 4] != b"PK\x03\x04" {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad local header"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad local header",
+        ));
     }
     let name_len = u16_le(data, off + 26) as usize;
     let extra_len = u16_le(data, off + 28) as usize;
     let payload_start = off + 30 + name_len + extra_len;
     let payload_end = payload_start + entry.comp_size;
     if payload_end > data.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "zip payload eof"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "zip payload eof",
+        ));
     }
     let payload = &data[payload_start..payload_end];
     match entry.method {
@@ -820,9 +829,7 @@ fn parse_pdf_text_stream(stream: &[u8], out: &mut Vec<u8>) {
                         c if (b'0'..=b'7').contains(&c) => {
                             let mut oct = (c - b'0') as u32;
                             for _ in 0..2 {
-                                if i + 1 < stream.len()
-                                    && (b'0'..=b'7').contains(&stream[i + 1])
-                                {
+                                if i + 1 < stream.len() && (b'0'..=b'7').contains(&stream[i + 1]) {
                                     i += 1;
                                     oct = (oct << 3) | ((stream[i] - b'0') as u32);
                                 }
@@ -924,11 +931,7 @@ fn extract_pdf_in_process(data: &[u8]) -> Option<Vec<u8>> {
         }
         pos = payload_start + end_rel + 9;
     }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 fn extract_pdf(path: &Path) -> io::Result<Vec<u8>> {

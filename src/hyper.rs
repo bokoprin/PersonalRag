@@ -11,16 +11,15 @@ use crate::pattern::{PatternError, RegexPattern, WildcardPattern};
 use crate::simd;
 use crate::unicode::{normalize_str, normalize_utf8};
 use crate::{
-    ExactMatcher, SearchHit, SearchLimits, SearchMetrics, SearchOutcome,
-    fold_for_index, ratio,
+    ExactMatcher, SearchHit, SearchLimits, SearchMetrics, SearchOutcome, fold_for_index, ratio,
 };
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::borrow::Cow;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -42,6 +41,7 @@ const SUB_FULL_BLOCK: u8 = 254;
 const Q3_L1_EMPTY: u32 = u32::MAX;
 const MAX_RARE_DF: u8 = 16;
 const DOC_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(not(windows))]
 const MMAP_POOL_MAX_FILES: usize = 512;
 
 #[derive(Debug)]
@@ -164,8 +164,16 @@ impl MmapView {
         }
 
         // SAFETY: Valid fd and positive length; read-only private mapping.
-        let ptr =
-            unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ,
+                MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
         if ptr == MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
@@ -428,12 +436,14 @@ impl DocVerifyCache {
     }
 }
 
+#[cfg(not(windows))]
 #[derive(Default)]
 struct MmapPool {
     map: FxHashMap<u32, Arc<MmapView>>,
     order: VecDeque<u32>,
 }
 
+#[cfg(not(windows))]
 impl MmapPool {
     fn get(&self, file_id: u32) -> Option<Arc<MmapView>> {
         self.map.get(&file_id).cloned()
@@ -745,7 +755,10 @@ impl Drop for HyperPool {
 /// Zero-copy `mmap`-backed PersonalRag V3.4 HyperIndex with persistent worker pool & live delta overlay.
 pub struct HyperIndex {
     root: PathBuf,
+    #[cfg(not(windows))]
     mmap: MmapView,
+    #[cfg(windows)]
+    mmap: Vec<u8>,
     selected_source_bytes: u64,
     block_count: usize,
     words_per_bitmap: usize,
@@ -758,7 +771,9 @@ pub struct HyperIndex {
     postings_offset: usize,
     files: Vec<FileEntry>,
     blocks: Vec<BlockMeta>,
-    base_mmaps: Vec<OnceLock<MmapView>>,
+    #[cfg(not(windows))]
+    base_mmaps: Vec<OnceLock<Arc<MmapView>>>,
+    #[cfg(not(windows))]
     mmap_pool: Mutex<MmapPool>,
     doc_cache: Mutex<DocVerifyCache>,
     overlay: RwLock<HyperOverlay>,
@@ -1162,8 +1177,8 @@ fn ingest_span_bytes(
             let base_ptr = folded_all.as_ptr() as usize;
             total_nl += simd::for_each_line(folded_all, |line| {
                 let line_off = (line.as_ptr() as usize).saturating_sub(base_ptr);
-                let line_sub = ((chunk_block_base + line_off) >> SUB_SHIFT)
-                    .min(SUB_FULL_BLOCK as usize) as u8;
+                let line_sub =
+                    ((chunk_block_base + line_off) >> SUB_SHIFT).min(SUB_FULL_BLOCK as usize) as u8;
                 index_folded_ascii_line(
                     line,
                     line_sub,
@@ -1193,8 +1208,8 @@ fn ingest_span_bytes(
                 }
                 let raw_line = &chunk[pos..content_end];
                 if !raw_line.is_empty() {
-                    let line_sub = ((chunk_block_base + pos) >> SUB_SHIFT)
-                        .min(SUB_FULL_BLOCK as usize) as u8;
+                    let line_sub =
+                        ((chunk_block_base + pos) >> SUB_SHIFT).min(SUB_FULL_BLOCK as usize) as u8;
                     if simd::try_fold_ascii_lower_into(raw_line, fold_buf) {
                         index_folded_ascii_line(
                             fold_buf.as_slice(),
@@ -1386,7 +1401,8 @@ pub fn build_and_publish_hyper(
                     let mapped_holder;
                     let doc_holder;
                     let bytes: &[u8] = if entry.kind.is_document() {
-                        doc_holder = hyper_doc::extract_logical_units_bytes(&full_path, entry.kind)?;
+                        doc_holder =
+                            hyper_doc::extract_logical_units_bytes(&full_path, entry.kind)?;
                         doc_holder.as_slice()
                     } else if entry.size < 32 * 1024 {
                         read_buf.clear();
@@ -1610,8 +1626,8 @@ pub fn build_and_publish_hyper(
         + bloom.len() * 8
         + CHECKSUM_BYTES;
 
-    let anchor_target_bytes = ((selected_source_bytes as u128 * HYPER_ANCHOR_TARGET_NUM)
-        / HYPER_RATIO_DEN) as usize;
+    let anchor_target_bytes =
+        ((selected_source_bytes as u128 * HYPER_ANCHOR_TARGET_NUM) / HYPER_RATIO_DEN) as usize;
     let anchor_budget = anchor_target_bytes.saturating_sub(required_bytes);
 
     let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); MAX_RARE_DF as usize + 1];
@@ -1677,7 +1693,8 @@ pub fn build_and_publish_hyper(
     }
     anchor_entries.sort_unstable();
 
-    let mut out = Vec::with_capacity(required_bytes + anchor_entries.len() * 8 + postings_buf.len());
+    let mut out =
+        Vec::with_capacity(required_bytes + anchor_entries.len() * 8 + postings_buf.len());
     out.resize(HEADER_BYTES, 0);
 
     let catalog_offset = out.len();
@@ -1775,11 +1792,7 @@ pub fn build_and_publish_hyper(
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn compute_span_sub_window(
-    span_bytes: &[u8],
-    blk_off: usize,
-    sub: u8,
-) -> Option<(usize, usize)> {
+fn compute_span_sub_window(span_bytes: &[u8], blk_off: usize, sub: u8) -> Option<(usize, usize)> {
     if sub == SUB_FULL_BLOCK {
         return Some((0, span_bytes.len()));
     }
@@ -1811,14 +1824,20 @@ fn compute_span_sub_window(
 }
 
 #[inline]
-fn base_line_at_offset(span_bytes: &[u8], sp_start_line: u32, sp_line_count: u32, win_start: usize) -> u32 {
+fn base_line_at_offset(
+    span_bytes: &[u8],
+    sp_start_line: u32,
+    sp_line_count: u32,
+    win_start: usize,
+) -> u32 {
     if win_start == 0 {
         return sp_start_line;
     }
     if win_start <= span_bytes.len() / 2 {
         sp_start_line + simd::count_byte(&span_bytes[..win_start], b'\n') as u32
     } else {
-        let has_trailing = u32::from(!span_bytes.is_empty() && *span_bytes.last().unwrap() != b'\n');
+        let has_trailing =
+            u32::from(!span_bytes.is_empty() && *span_bytes.last().unwrap() != b'\n');
         let total_nl = sp_line_count.saturating_sub(has_trailing);
         let nl_after = simd::count_byte(&span_bytes[win_start..], b'\n') as u32;
         sp_start_line + total_nl.saturating_sub(nl_after)
@@ -1827,6 +1846,10 @@ fn base_line_at_offset(span_bytes: &[u8], sp_start_line: u32, sp_line_count: u32
 
 impl HyperIndex {
     pub fn open(root: impl AsRef<Path>, index_path: impl AsRef<Path>) -> Result<Self> {
+        // A retained Windows file mapping prevents replacing an existing index on reload.
+        #[cfg(windows)]
+        let mmap = fs::read(index_path.as_ref())?;
+        #[cfg(not(windows))]
         let mmap = MmapView::open(index_path.as_ref())?;
         let data = mmap.as_slice();
         if data.len() < HEADER_BYTES + 8 {
@@ -1835,8 +1858,7 @@ impl HyperIndex {
         if &data[0..8] != HYPER_INDEX_MAGIC {
             return Err(HyperError::InvalidFormat("bad magic"));
         }
-        if read_u32_le(data, 8) != HYPER_INDEX_VERSION
-            || read_u32_le(data, 12) != HYPER_SEMANTIC_ID
+        if read_u32_le(data, 8) != HYPER_INDEX_VERSION || read_u32_le(data, 12) != HYPER_SEMANTIC_ID
         {
             return Err(HyperError::InvalidFormat("version/semantic mismatch"));
         }
@@ -1955,12 +1977,16 @@ impl HyperIndex {
             postings_offset,
             files,
             blocks,
+            #[cfg(not(windows))]
             base_mmaps: (0..file_count).map(|_| OnceLock::new()).collect(),
+            #[cfg(not(windows))]
             mmap_pool: Mutex::new(MmapPool::default()),
             doc_cache: Mutex::new(DocVerifyCache::default()),
             overlay: RwLock::new(overlay),
             pool: OnceLock::new(),
-            avail_threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+            avail_threads: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
         })
     }
 
@@ -2093,10 +2119,7 @@ impl HyperIndex {
             if ov.tombstones.contains(&fid) {
                 continue;
             }
-            let rel = ov
-                .path_overrides
-                .get(&fid)
-                .unwrap_or(&base.rel_path);
+            let rel = ov.path_overrides.get(&fid).unwrap_or(&base.rel_path);
             if matches_path(rel) {
                 results.push(HyperFileInfo {
                     file_id: fid,
@@ -2115,9 +2138,12 @@ impl HyperIndex {
 
     /// Extracts a single 1-indexed line/logical unit for GUI preview using DocVerifyCache or MmapPool.
     pub fn preview_line(&self, file_id: u32, line_number: u32) -> Result<String> {
-        let info = self
-            .file_info(file_id)
-            .ok_or_else(|| HyperError::Io(io::Error::new(io::ErrorKind::NotFound, "file deleted or missing")))?;
+        let info = self.file_info(file_id).ok_or_else(|| {
+            HyperError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "file deleted or missing",
+            ))
+        })?;
         if info.kind.is_document() {
             let doc = self.get_doc_bytes_at(file_id, &info.rel_path, info.kind)?;
             Ok(extract_line_at(doc.as_slice(), line_number, 1))
@@ -2360,9 +2386,8 @@ impl HyperIndex {
         for _ in 0..o_len {
             let fid = read_varint(&data, &mut cursor)? as u32;
             let plen = read_varint(&data, &mut cursor)? as usize;
-            let p = PathBuf::from(
-                String::from_utf8_lossy(&data[cursor..cursor + plen]).into_owned(),
-            );
+            let p =
+                PathBuf::from(String::from_utf8_lossy(&data[cursor..cursor + plen]).into_owned());
             cursor += plen;
             path_overrides.insert(fid, p);
         }
@@ -2372,9 +2397,8 @@ impl HyperIndex {
         for _ in 0..u_len {
             let file_id = read_varint(&data, &mut cursor)? as u32;
             let plen = read_varint(&data, &mut cursor)? as usize;
-            let rel_path = PathBuf::from(
-                String::from_utf8_lossy(&data[cursor..cursor + plen]).into_owned(),
-            );
+            let rel_path =
+                PathBuf::from(String::from_utf8_lossy(&data[cursor..cursor + plen]).into_owned());
             cursor += plen;
             let kind = DocKind::from_u8(data[cursor]);
             let is_pure_ascii = data[cursor + 1] != 0;
@@ -2435,6 +2459,7 @@ impl HyperIndex {
     }
 
     fn invalidate_caches(&self, file_id: u32) {
+        #[cfg(not(windows))]
         if let Ok(mut pool) = self.mmap_pool.lock() {
             pool.invalidate(file_id);
         }
@@ -2444,17 +2469,30 @@ impl HyperIndex {
     }
 
     #[inline]
-    fn get_plain_mmap_base(&self, file_id: u32, rel_path: &Path) -> Result<&[u8]> {
+    #[cfg(not(windows))]
+    fn get_plain_mmap_base(&self, file_id: u32, rel_path: &Path) -> Result<Arc<MmapView>> {
         let slot = &self.base_mmaps[file_id as usize];
         if let Some(view) = slot.get() {
-            return Ok(view.as_slice());
+            return Ok(Arc::clone(view));
         }
         let full = self.root.join(rel_path);
         let view = MmapView::open(&full)?;
-        let _ = slot.set(view);
-        Ok(slot.get().expect("OnceLock initialized").as_slice())
+        let _ = slot.set(Arc::new(view));
+        Ok(Arc::clone(slot.get().expect("OnceLock initialized")))
     }
 
+    #[cfg(windows)]
+    fn get_plain_mmap_base(&self, file_id: u32, rel_path: &Path) -> Result<Arc<MmapView>> {
+        self.get_plain_mmap_at(file_id, rel_path)
+    }
+
+    #[cfg(windows)]
+    fn get_plain_mmap_at(&self, _file_id: u32, rel_path: &Path) -> Result<Arc<MmapView>> {
+        // Unmap after verification so editors can overwrite a source between searches.
+        Ok(Arc::new(MmapView::open(&self.root.join(rel_path))?))
+    }
+
+    #[cfg(not(windows))]
     #[inline]
     fn get_plain_mmap_at(&self, file_id: u32, rel_path: &Path) -> Result<Arc<MmapView>> {
         if let Ok(pool) = self.mmap_pool.lock() {
@@ -2471,7 +2509,12 @@ impl HyperIndex {
     }
 
     #[inline]
-    fn get_doc_bytes_at(&self, file_id: u32, rel_path: &Path, kind: DocKind) -> Result<Arc<Vec<u8>>> {
+    fn get_doc_bytes_at(
+        &self,
+        file_id: u32,
+        rel_path: &Path,
+        kind: DocKind,
+    ) -> Result<Arc<Vec<u8>>> {
         if let Ok(cache) = self.doc_cache.lock() {
             if let Some(hit) = cache.get(file_id) {
                 return Ok(hit);
@@ -2678,101 +2721,101 @@ impl HyperIndex {
         (candidates, false, None, None)
     }
 
-#[inline]
-fn collect_ascii_fold_triggers(
-    query_bytes: &[u8],
-    case_sensitive: bool,
-    out: &mut [&'static [u8]; 10],
-) -> usize {
-    let mut n = 0_usize;
-    let mut has_s = false;
-    let mut has_i = false;
-    let mut has_n = false;
-    let mut has_j = false;
-    let mut has_semi = false;
-    let mut has_e1ba = false;
-    let mut has_tick = false;
-    let mut has_k = false;
-    let mut has_lig = false;
+    #[inline]
+    fn collect_ascii_fold_triggers(
+        query_bytes: &[u8],
+        case_sensitive: bool,
+        out: &mut [&'static [u8]; 10],
+    ) -> usize {
+        let mut n = 0_usize;
+        let mut has_s = false;
+        let mut has_i = false;
+        let mut has_n = false;
+        let mut has_j = false;
+        let mut has_semi = false;
+        let mut has_e1ba = false;
+        let mut has_tick = false;
+        let mut has_k = false;
+        let mut has_lig = false;
 
-    if case_sensitive {
-        for &b in query_bytes {
-            match b {
-                b';' => has_semi = true,
-                b'`' => has_tick = true,
-                b'K' => has_k = true,
-                _ => {}
+        if case_sensitive {
+            for &b in query_bytes {
+                match b {
+                    b';' => has_semi = true,
+                    b'`' => has_tick = true,
+                    b'K' => has_k = true,
+                    _ => {}
+                }
             }
-        }
-    } else {
-        for &b in query_bytes {
-            match b {
-                b's' => {
-                    has_s = true;
-                    has_e1ba = true;
-                    has_lig = true;
-                }
-                b'i' => {
-                    has_i = true;
-                    has_lig = true;
-                }
-                b'n' => has_n = true,
-                b'j' => has_j = true,
-                b';' => has_semi = true,
-                b'h' | b't' | b'w' | b'y' | b'a' => {
-                    has_e1ba = true;
-                    if b == b't' {
+        } else {
+            for &b in query_bytes {
+                match b {
+                    b's' => {
+                        has_s = true;
+                        has_e1ba = true;
                         has_lig = true;
                     }
+                    b'i' => {
+                        has_i = true;
+                        has_lig = true;
+                    }
+                    b'n' => has_n = true,
+                    b'j' => has_j = true,
+                    b';' => has_semi = true,
+                    b'h' | b't' | b'w' | b'y' | b'a' => {
+                        has_e1ba = true;
+                        if b == b't' {
+                            has_lig = true;
+                        }
+                    }
+                    b'`' => has_tick = true,
+                    b'k' => has_k = true,
+                    b'f' | b'l' => has_lig = true,
+                    _ => {}
                 }
-                b'`' => has_tick = true,
-                b'k' => has_k = true,
-                b'f' | b'l' => has_lig = true,
-                _ => {}
             }
         }
-    }
 
-    if has_s {
-        out[n] = &[0xC3, 0x9F];
-        n += 1;
-        out[n] = &[0xC5, 0xBF];
-        n += 1;
+        if has_s {
+            out[n] = &[0xC3, 0x9F];
+            n += 1;
+            out[n] = &[0xC5, 0xBF];
+            n += 1;
+        }
+        if has_i {
+            out[n] = &[0xC4, 0xB0];
+            n += 1;
+        }
+        if has_n {
+            out[n] = &[0xC5, 0x89];
+            n += 1;
+        }
+        if has_j {
+            out[n] = &[0xC7, 0xB0];
+            n += 1;
+        }
+        if has_semi {
+            out[n] = &[0xCD, 0xBE];
+            n += 1;
+        }
+        if has_e1ba {
+            out[n] = &[0xE1, 0xBA];
+            n += 1;
+        }
+        if has_tick {
+            out[n] = &[0xE1, 0xBF, 0xAF];
+            n += 1;
+        }
+        if has_k {
+            out[n] = &[0xE2, 0x84, 0xAA];
+            n += 1;
+        }
+        if has_lig {
+            out[n] = &[0xEF, 0xAC];
+            n += 1;
+        }
+        n
     }
-    if has_i {
-        out[n] = &[0xC4, 0xB0];
-        n += 1;
-    }
-    if has_n {
-        out[n] = &[0xC5, 0x89];
-        n += 1;
-    }
-    if has_j {
-        out[n] = &[0xC7, 0xB0];
-        n += 1;
-    }
-    if has_semi {
-        out[n] = &[0xCD, 0xBE];
-        n += 1;
-    }
-    if has_e1ba {
-        out[n] = &[0xE1, 0xBA];
-        n += 1;
-    }
-    if has_tick {
-        out[n] = &[0xE1, 0xBF, 0xAF];
-        n += 1;
-    }
-    if has_k {
-        out[n] = &[0xE2, 0x84, 0xAA];
-        n += 1;
-    }
-    if has_lig {
-        out[n] = &[0xEF, 0xAC];
-        n += 1;
-    }
-    n
-}
 
     /// Verifies a single contiguous byte slice for literal hits (shared by base spans & delta upserts).
     #[allow(clippy::too_many_arguments)]
@@ -2791,6 +2834,56 @@ fn collect_ascii_fold_triggers(
         stop_flag: Option<&AtomicBool>,
     ) {
         let mut emitted = 0_usize;
+        // Fast path for non-ASCII CJK / Kana / exact-UTF-8 queries (zero NFC/case-fold ambiguity):
+        // scan the entire mmap'd span with AVX-512/AVX2 memmem_cs without per-line normalize_utf8!
+        if !query_is_ascii
+            && !query_bytes.is_empty()
+            && std::str::from_utf8(query_bytes).is_ok_and(|s| {
+                s.chars().all(|c| {
+                    matches!(
+                        c as u32,
+                        0x20..=0x40
+                            | 0x5B..=0x60
+                            | 0x7B..=0x7E
+                            | 0x3000..=0x303F
+                            | 0x3041..=0x3096
+                            | 0x30A1..=0x30FA
+                            | 0x4E00..=0x9FFF
+                            | 0x3400..=0x4DBF
+                    )
+                })
+            })
+        {
+            let mut search_pos = 0_usize;
+            let mut counted_until = 0_usize;
+            let mut current_line = start_line;
+            while search_pos < span_bytes.len() && emitted < max_per_file {
+                if stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    return;
+                }
+                let Some(rel) = simd::memmem_cs(&span_bytes[search_pos..], query_bytes) else {
+                    return;
+                };
+                let abs_pos = search_pos + rel;
+                let line_start = match simd::memrchr(&span_bytes[..abs_pos], b'\n') {
+                    Some(nl) => nl + 1,
+                    None => 0,
+                };
+                if line_start > counted_until {
+                    current_line +=
+                        simd::count_byte(&span_bytes[counted_until..line_start], b'\n') as u32;
+                    counted_until = line_start;
+                }
+                out_hits.push(SearchHit {
+                    file_id,
+                    line_number: current_line,
+                    byte_offset_in_line: (abs_pos - line_start) as u32,
+                });
+                emitted += 1;
+                search_pos = abs_pos + 1;
+            }
+            return;
+        }
         if is_pure_ascii && query_is_ascii {
             let mut search_pos = 0_usize;
             let mut counted_until = 0_usize;
@@ -2857,7 +2950,8 @@ fn collect_ascii_fold_triggers(
                     if hit_count >= max_per_file {
                         return false;
                     }
-                    if (hit_count & 63) == 0 && stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    if (hit_count & 63) == 0 && stop_flag.is_some_and(|f| f.load(Ordering::Relaxed))
+                    {
                         return false;
                     }
                     true
@@ -2928,8 +3022,7 @@ fn collect_ascii_fold_triggers(
                 while sp_idx < special_lines.len() && special_lines[sp_idx].1 <= abs_pos {
                     sp_idx += 1;
                 }
-                let in_special =
-                    sp_idx < special_lines.len() && abs_pos >= special_lines[sp_idx].0;
+                let in_special = sp_idx < special_lines.len() && abs_pos >= special_lines[sp_idx].0;
                 let followed_by_non_ascii = span_bytes
                     .get(abs_pos + query_bytes.len())
                     .is_some_and(|&b| b >= 0x80);
@@ -3019,8 +3112,7 @@ fn collect_ascii_fold_triggers(
                     let mut positions = exact_matcher.find_all(hay);
                     if let Some(first_pos) = positions.next() {
                         if ls > sp_counted {
-                            sp_line +=
-                                simd::count_byte(&span_bytes[sp_counted..ls], b'\n') as u32;
+                            sp_line += simd::count_byte(&span_bytes[sp_counted..ls], b'\n') as u32;
                             sp_counted = ls;
                         }
                         for m_pos in std::iter::once(first_pos).chain(positions) {
@@ -3044,7 +3136,8 @@ fn collect_ascii_fold_triggers(
                     }
                 }
                 if out_hits.len() > out_start + 1 {
-                    out_hits[out_start..].sort_unstable_by_key(|h| (h.line_number, h.byte_offset_in_line));
+                    out_hits[out_start..]
+                        .sort_unstable_by_key(|h| (h.line_number, h.byte_offset_in_line));
                 }
             }
             return;
@@ -3400,7 +3493,10 @@ fn collect_ascii_fold_triggers(
                                     }
                                 } else {
                                     match self.get_plain_mmap_base(sp.file_id, rel_path) {
-                                        Ok(v) => v,
+                                        Ok(v) => {
+                                            mmap_holder = v;
+                                            mmap_holder.as_slice()
+                                        }
                                         Err(e) => {
                                             res = Err(e);
                                             break 'outer;
@@ -3436,7 +3532,12 @@ fn collect_ascii_fold_triggers(
                                     Some(stop_ref),
                                 );
                                 if win_start > 0 && local_hits.len() > before {
-                                    let base_line = base_line_at_offset(span_bytes, sp.start_line, sp.line_count, win_start);
+                                    let base_line = base_line_at_offset(
+                                        span_bytes,
+                                        sp.start_line,
+                                        sp.line_count,
+                                        win_start,
+                                    );
                                     for h in &mut local_hits[before..] {
                                         h.line_number += base_line;
                                     }
@@ -3495,7 +3596,8 @@ fn collect_ascii_fold_triggers(
                         mmap_holder = self.get_plain_mmap_at(sp.file_id, rel_path)?;
                         mmap_holder.as_slice()
                     } else {
-                        self.get_plain_mmap_base(sp.file_id, rel_path)?
+                        mmap_holder = self.get_plain_mmap_base(sp.file_id, rel_path)?;
+                        mmap_holder.as_slice()
                     };
                     if (sp.start as usize + sp.len as usize) > full_slice.len() {
                         return Err(HyperError::SourceDrift(rel_path.to_path_buf()));
@@ -3531,7 +3633,12 @@ fn collect_ascii_fold_triggers(
                         None,
                     );
                     if win_start > 0 && raw_hits.len() > before {
-                        let base_line = base_line_at_offset(span_bytes, sp.start_line, sp.line_count, win_start);
+                        let base_line = base_line_at_offset(
+                            span_bytes,
+                            sp.start_line,
+                            sp.line_count,
+                            win_start,
+                        );
                         for h in &mut raw_hits[before..] {
                             h.line_number += base_line;
                         }
@@ -3546,7 +3653,11 @@ fn collect_ascii_fold_triggers(
             (raw_hits, 1, 1)
         } else if limits.is_none() {
             let total = raw_hits.len();
-            let max_fid = raw_hits.iter().map(|h| h.file_id as usize).max().unwrap_or(0);
+            let max_fid = raw_hits
+                .iter()
+                .map(|h| h.file_id as usize)
+                .max()
+                .unwrap_or(0);
             let mut seen_bits = vec![0_u64; (max_fid + 1).div_ceil(64)];
             let mut unique_files = 0_usize;
             for h in &raw_hits {
@@ -3621,7 +3732,12 @@ fn collect_ascii_fold_triggers(
             if let Some(folded) = folded_anchor.as_deref() {
                 self.filter_candidates(folded)
             } else {
-                ((0..self.block_count).map(|b| (b, SUB_FULL_BLOCK)).collect(), false, None, None)
+                (
+                    (0..self.block_count).map(|b| (b, SUB_FULL_BLOCK)).collect(),
+                    false,
+                    None,
+                    None,
+                )
             };
         let candidate_bytes: u64 = candidate_blocks
             .iter()
@@ -3732,7 +3848,8 @@ fn collect_ascii_fold_triggers(
                 if (sp.start as usize + sp.len as usize) > full_slice.len() {
                     return Err(HyperError::SourceDrift(rel_path.to_path_buf()));
                 }
-                let span_bytes = &full_slice[sp.start as usize..(sp.start as usize + sp.len as usize)];
+                let span_bytes =
+                    &full_slice[sp.start as usize..(sp.start as usize + sp.len as usize)];
                 verification_bytes += span_bytes.len() as u64;
 
                 if let Some(anchor) = anchor_ascii_lower.as_deref() {
@@ -3752,11 +3869,11 @@ fn collect_ascii_fold_triggers(
                                 Some(nl) => nl + 1,
                                 None => 0,
                             };
-                            let line_end_with_nl =
-                                match simd::memchr(&span_bytes[abs_pos..], b'\n') {
-                                    Some(nl) => abs_pos + nl + 1,
-                                    None => span_bytes.len(),
-                                };
+                            let line_end_with_nl = match simd::memchr(&span_bytes[abs_pos..], b'\n')
+                            {
+                                Some(nl) => abs_pos + nl + 1,
+                                None => span_bytes.len(),
+                            };
                             let mut content_end = line_end_with_nl;
                             if content_end > line_start && span_bytes[content_end - 1] == b'\n' {
                                 content_end -= 1;
@@ -3819,12 +3936,13 @@ fn collect_ascii_fold_triggers(
                                         Some(nl) => nl + 1,
                                         None => 0,
                                     };
-                                    let le =
-                                        match simd::memchr(&span_bytes[abs_pos..ascii_limit], b'\n')
-                                        {
-                                            Some(nl) => abs_pos + nl + 1,
-                                            None => ascii_limit,
-                                        };
+                                    let le = match simd::memchr(
+                                        &span_bytes[abs_pos..ascii_limit],
+                                        b'\n',
+                                    ) {
+                                        Some(nl) => abs_pos + nl + 1,
+                                        None => ascii_limit,
+                                    };
                                     let mut ce = le;
                                     if ce > ls && span_bytes[ce - 1] == b'\n' {
                                         ce -= 1;
@@ -3838,7 +3956,8 @@ fn collect_ascii_fold_triggers(
                                             current_line += simd::count_byte(
                                                 &span_bytes[counted_until..ls],
                                                 b'\n',
-                                            ) as u32;
+                                            )
+                                                as u32;
                                             counted_until = ls;
                                         }
                                         for orig in starts {
@@ -4085,8 +4204,10 @@ impl OwnedIncrementalState {
                         let hay = norm.as_ref().map(|n| n.bytes()).unwrap_or(raw);
                         if let Some(pos) = exact.find_all(hay).into_iter().next() {
                             let mut nh = h.clone();
-                            nh.byte_offset_in_line =
-                                norm.as_ref().map(|n| n.origin_at(pos)).unwrap_or(pos as u32);
+                            nh.byte_offset_in_line = norm
+                                .as_ref()
+                                .map(|n| n.origin_at(pos))
+                                .unwrap_or(pos as u32);
                             narrowed.push(nh);
                         }
                     }
@@ -4207,14 +4328,14 @@ impl OwnedIncrementalState {
                     let mmap_holder;
                     let override_path = ov.path_overrides.get(&sp.file_id);
                     let full_slice: &[u8] = if entry.kind.is_document() {
-                        doc_holder =
-                            index.get_doc_bytes_at(sp.file_id, rel_path, entry.kind)?;
+                        doc_holder = index.get_doc_bytes_at(sp.file_id, rel_path, entry.kind)?;
                         doc_holder.as_slice()
                     } else if override_path.is_some() {
                         mmap_holder = index.get_plain_mmap_at(sp.file_id, rel_path)?;
                         mmap_holder.as_slice()
                     } else {
-                        index.get_plain_mmap_base(sp.file_id, rel_path)?
+                        mmap_holder = index.get_plain_mmap_base(sp.file_id, rel_path)?;
+                        mmap_holder.as_slice()
                     };
                     let span_bytes =
                         &full_slice[sp.start as usize..(sp.start as usize + sp.len as usize)];
@@ -4256,7 +4377,11 @@ impl OwnedIncrementalState {
                         let raw_line = extract_line_at(
                             scan_slice,
                             h.line_number,
-                            if win_start == 0 { sp.start_line } else { base_line },
+                            if win_start == 0 {
+                                sp.start_line
+                            } else {
+                                base_line
+                            },
                         );
                         hits.push(IncrementalHit {
                             file_id: sp.file_id,
@@ -4294,7 +4419,7 @@ impl OwnedIncrementalState {
             candidate_blocks: cand_len,
             elapsed: t0.elapsed(),
         })
-      }
+    }
 }
 
 pub struct IncrementalSearchSession<'a> {
