@@ -38,10 +38,29 @@ fn parse_args() -> Result<GuiArgs, String> {
         }
     }
     Ok(GuiArgs {
-        root: root.ok_or_else(usage)?,
-        store: store.ok_or_else(usage)?,
+        root: root.or_else(default_root).ok_or_else(usage)?,
+        store: store.or_else(default_store).ok_or_else(usage)?,
         extractor,
     })
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+/// Double-click convenience: index the user's Documents folder by default.
+fn default_root() -> Option<PathBuf> {
+    home_dir().map(|home| home.join("Documents"))
+}
+
+/// Keep the index out of the user's document tree: %LOCALAPPDATA%\PersonalRag\store.
+fn default_store() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|home| home.join(".local/share")))
+        .map(|base| base.join("PersonalRag").join("store"))
 }
 
 fn usage() -> String {
@@ -49,7 +68,9 @@ fn usage() -> String {
         "PersonalRag V2 GUI\n",
         "Usage: personalrag-v2-gui --root <indexed-root> --store <index-store> ",
         "[--pdftotext <path>] [--unzip <path>] [--zstd <path>]\n",
-        "PERSONALRAG_ROOT and PERSONALRAG_STORE may be used instead of --root/--store."
+        "PERSONALRAG_ROOT and PERSONALRAG_STORE may be used instead of --root/--store.\n",
+        "When both are omitted, defaults are used: root = %USERPROFILE%\\Documents, ",
+        "store = %LOCALAPPDATA%\\PersonalRag\\store (double-click launch supported)."
     )
     .to_string()
 }

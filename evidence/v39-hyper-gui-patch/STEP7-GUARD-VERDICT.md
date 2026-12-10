@@ -68,6 +68,14 @@ matched their post-images) and comparing:
      file_ids: added `metadata_file_ids` map (rel_path -> file_id) loaded via
      `incremental::load_bundle`; `row_from_info` prefers the metadata file_id and falls back to
      the hyper-internal id when no bundle exists. This fixed the remaining `gui_search` failure.
+  4. `src/bin/personalrag_gui.rs` (post-commit, user-reported usability defect) — double-click
+     launch showed a usage-error MessageBox because `--root`/`--store` were mandatory. parse_args
+     now falls back to defaults (root = `%USERPROFILE%\Documents`, store =
+     `%LOCALAPPDATA%\PersonalRag\store`) when neither CLI args nor `PERSONALRAG_ROOT`/
+     `PERSONALRAG_STORE` are given; usage text updated. Verified on the native Windows desktop
+     (see VERIFICATION.md). Shared parse_args is also used by the non-Windows main, which now
+     prints the resolved defaults instead of a usage error when args are omitted; no test or
+     other binary consumes parse_args.
 
 Exact deltas were recorded during the session as `/tmp/prv39-verification/15-fix-deltas.log`
 (diff of pure-patch state vs committed state; ephemeral).

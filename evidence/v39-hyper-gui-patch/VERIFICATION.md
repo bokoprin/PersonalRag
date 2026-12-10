@@ -76,6 +76,34 @@ metadata-file_id contract in the patched `GuiSearchSession`. Both were fixed in 
   the 6 files changed by the patch. Expected: the patch does not update the seal. Regenerating
   the 6 hashes is a separate decision, deliberately not taken in this commit.
 
+## Native Windows behavior verification (2026-12-10, real desktop)
+
+Fix under test: `src/bin/personalrag_gui.rs` parse_args now falls back to defaults
+(root = `%USERPROFILE%\Documents`, store = `%LOCALAPPDATA%\PersonalRag\store`) when neither
+CLI args nor env vars are given, so double-click launch works instead of showing the
+usage-error MessageBox. Linux suite re-run after the fix: 82 passed / 9 failed (same
+pre-existing document_extraction environmental failures; no new failures).
+
+Test corpus: `C:\shinsuke\prtest\root\{alpha,beta,gamma}.txt` (3 small files, English +
+Japanese tokens). Launches performed from WSL via `powershell.exe Start-Process`; window
+state verified via `Get-Process` (Responding=True) and full-screen captures.
+
+| scenario | result | evidence |
+|---|---|---|
+| launch with `--root`/`--store` | window "PersonalRag V3.2 — Hyper SIMD + Live Delta", Responding=True, index built at startup | screenshots/gui-noarg-launch.png (analog), Get-Process |
+| path search "alpha" (typed into File/path; live search on EN_CHANGE) | row: alpha.txt, 73 B, Modified 2026-12-10 12:34:20Z | screenshots/gui-path-search.png |
+| content search "quantum" (Content field) | row: alpha.txt, **Hits=1, Location "Line 1 · byte 10"**, preview pane shows "zebrafish quantum flux study" | screenshots/gui-content-search.png |
+| **no-argument launch (double-click equivalent)**, USERPROFILE/LOCALAPPDATA overridden to an isolated test home | window opens directly (no usage dialog), default store created at `%LOCALAPPDATA%\PersonalRag\store`, default root indexed and searchable ("sunflower" -> sunflower.txt row) | screenshots/gui-noarg-launch.png, gui-noarg-search.png |
+
+Automation observations (product UX notes, not defects blocking use):
+- The message loop does not call `IsDialogMessage`, so Tab does not move focus between
+  controls in this non-dialog window; mouse click is the way to switch fields.
+- Ctrl+A select-all did not replace text when driven via SendKeys in automation; direct
+  user typing/mouse selection was not affected in observed behavior.
+
+Privacy note: screenshots are full-desktop captures and include the user's other open
+windows (chat app sidebar). Review or strip them before pushing this repo to a public remote.
+
 ## Raw logs (WSL, outside repo; may be ephemeral)
 
 `/tmp/prv39-final/{builds,test,guards,file-hashes}.log`,
