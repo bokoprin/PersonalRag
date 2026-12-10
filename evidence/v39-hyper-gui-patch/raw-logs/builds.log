@@ -1,0 +1,15 @@
+## cargo check --all-targets
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.78s
+EXIT=0
+
+## cargo build
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.62s
+EXIT=0
+
+## cargo build --release
+    Finished `release` profile [optimized] target(s) in 0.61s
+EXIT=0
+
+## cargo build --release --target x86_64-pc-windows-gnu
+    Finished `release` profile [optimized] target(s) in 0.66s
+EXIT=0

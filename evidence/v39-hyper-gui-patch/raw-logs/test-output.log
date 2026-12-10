@@ -1,0 +1,275 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.79s
+     Running unittests src/lib.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/personalrag_v2-299ebb72a38eaf4e)
+
+running 26 tests
+test gui::send_tests::gui_session_can_live_on_background_search_thread ... ok
+test metadata::tests::separator_canonicalization_is_search_only ... ok
+test metadata::tests::metadata_format_identity_is_separate_from_content_index ... ok
+test extraction::tests::xml_entities_and_paragraph_boundaries_are_deterministic ... ok
+test gui::tests::file_size_and_modified_time_are_human_readable ... ok
+test extraction::tests::utf16_xml_is_supported ... ok
+test incremental::content_mapping_path_tests::windows_content_mapping_canonicalizes_only_separator_direction ... ok
+test extraction::tests::xlsx_shared_inline_formula_and_cell_boundaries_are_exact ... ok
+test gui::tests::file_query_uses_frozen_unicode_and_separator_semantics ... ok
+test pattern::tests::wildcard_uses_same_nfa_and_escape_rules ... ok
+test persistent::crc_tests::crc64_ecma_matches_standard_check_vector ... ok
+test pattern::tests::regex_rejects_unsafe_features_and_normalizes_escaped_literal_runs ... ok
+test gui::tests::context_preview_is_utf8_safe_and_bounded ... ok
+test unicode::tests::hangul_composition_is_algorithmic ... ok
+test pattern::tests::nfa_supports_frozen_core_grammar_without_backtracking ... ok
+test unicode::tests::japanese_ascii_is_byte_preserving_but_unicode_special_cases_are_not ... ok
+test unicode::tests::nfc_and_casefold_semantics_match_frozen_examples ... ok
+test unicode::tests::unicode_version_is_frozen ... ok
+test windows_watch::tests::parses_file_notify_information_create_rename_modify_delete ... ok
+test product::tests::metadata_scan_keeps_all_files_but_marks_only_supported_content ... ok
+test unicode::tests::every_table_composition_pair_normalizes_to_its_composed_scalar ... ok
+test unicode::tests::generated_python_unicode_15_1_oracle_vectors_match ... ok
+test gui::tests::gui_session_uses_hyper_v3_incremental_and_live_delta_overlay ... ok
+test adaptive_tests::adaptive_presence_chooses_smallest_exact_representation_and_preserves_membership ... ok
+test persistent::format_version_tests::frozen_unicode_semantics_reject_prior_format_v1 ... ok
+test pattern::tests::indexed_pattern_search_equals_candidate_free_verification ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.47s
+
+     Running unittests src/bin/hyper_bench.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/hyper_bench-e44bfe9a78431799)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/incremental_storm_bench.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/incremental_storm_bench-3717607cc5823c79)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/metadata_bench.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/metadata_bench-7f363a2f0241bf6f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/persistent_bench.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/persistent_bench-457168ca2a4f3ac6)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/personalrag_v2_bench-a976f0acfaf9396e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/personalrag_gui.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/personalrag_v2_gui-66b26bb0944c4cb5)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/personalrag_indexer.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/personalrag_v2_indexer-f99bc50fa944ea3a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/document_extraction.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/document_extraction-12f081aa4d720ed1)
+
+running 9 tests
+test pdf_docx_xlsx_pptx_extractors_produce_expected_hard_units ... FAILED
+test extracted_docx_uses_frozen_unicode_nfc_and_full_fold_semantics ... FAILED
+test verification_capacity_hard_gate_fails_closed_before_publish ... FAILED
+test persistent_pdf_search_uses_exact_verification_store_and_combined_capacity ... FAILED
+test corrupt_new_verification_generation_falls_back_without_reextracting_old_index ... FAILED
+test document_source_drift_is_rejected_before_exact_verification ... FAILED
+test incremental_document_rename_reuses_base_verification_and_modify_reextracts ... FAILED
+test controlled_document_first_batch_stays_below_hard_slo ... FAILED
+test bundle_loader_falls_back_when_matching_verification_sidecar_is_corrupt ... FAILED
+
+failures:
+
+---- pdf_docx_xlsx_pptx_extractors_produce_expected_hard_units stdout ----
+
+thread 'pdf_docx_xlsx_pptx_extractors_produce_expected_hard_units' (25404) panicked at tests/document_extraction.rs:173:51:
+called `Result::unwrap()` on an `Err` value: Io(Os { code: 2, kind: NotFound, message: "No such file or directory" })
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- extracted_docx_uses_frozen_unicode_nfc_and_full_fold_semantics stdout ----
+
+thread 'extracted_docx_uses_frozen_unicode_nfc_and_full_fold_semantics' (25402) panicked at tests/document_extraction.rs:113:50:
+called `Result::unwrap()` on an `Err` value: Os { code: 2, kind: NotFound, message: "No such file or directory" }
+
+---- verification_capacity_hard_gate_fails_closed_before_publish stdout ----
+
+thread 'verification_capacity_hard_gate_fails_closed_before_publish' (25406) panicked at tests/document_extraction.rs:394:5:
+assertion failed: matches!(error, PersistentError::CapacityExceeded(_))
+
+---- persistent_pdf_search_uses_exact_verification_store_and_combined_capacity stdout ----
+
+thread 'persistent_pdf_search_uses_exact_verification_store_and_combined_capacity' (25405) panicked at tests/document_extraction.rs:238:86:
+called `Result::unwrap()` on an `Err` value: Verification(Io(Os { code: 2, kind: NotFound, message: "No such file or directory" }))
+
+---- corrupt_new_verification_generation_falls_back_without_reextracting_old_index stdout ----
+
+thread 'corrupt_new_verification_generation_falls_back_without_reextracting_old_index' (25400) panicked at tests/document_extraction.rs:298:70:
+called `Result::unwrap()` on an `Err` value: Verification(Io(Os { code: 2, kind: NotFound, message: "No such file or directory" }))
+
+---- document_source_drift_is_rejected_before_exact_verification stdout ----
+
+thread 'document_source_drift_is_rejected_before_exact_verification' (25401) panicked at tests/document_extraction.rs:493:70:
+called `Result::unwrap()` on an `Err` value: Verification(Io(Os { code: 2, kind: NotFound, message: "No such file or directory" }))
+
+---- incremental_document_rename_reuses_base_verification_and_modify_reextracts stdout ----
+
+thread 'incremental_document_rename_reuses_base_verification_and_modify_reextracts' (25403) panicked at tests/document_extraction.rs:329:70:
+called `Result::unwrap()` on an `Err` value: Verification(Io(Os { code: 2, kind: NotFound, message: "No such file or directory" }))
+
+---- controlled_document_first_batch_stays_below_hard_slo stdout ----
+
+thread 'controlled_document_first_batch_stays_below_hard_slo' (25399) panicked at tests/document_extraction.rs:521:86:
+called `Result::unwrap()` on an `Err` value: Verification(Io(Os { code: 2, kind: NotFound, message: "No such file or directory" }))
+
+---- bundle_loader_falls_back_when_matching_verification_sidecar_is_corrupt stdout ----
+
+thread 'bundle_loader_falls_back_when_matching_verification_sidecar_is_corrupt' (25398) panicked at tests/document_extraction.rs:419:10:
+called `Result::unwrap()` on an `Err` value: Verification(Io(Os { code: 2, kind: NotFound, message: "No such file or directory" }))
+
+
+failures:
+    bundle_loader_falls_back_when_matching_verification_sidecar_is_corrupt
+    controlled_document_first_batch_stays_below_hard_slo
+    corrupt_new_verification_generation_falls_back_without_reextracting_old_index
+    document_source_drift_is_rejected_before_exact_verification
+    extracted_docx_uses_frozen_unicode_nfc_and_full_fold_semantics
+    incremental_document_rename_reuses_base_verification_and_modify_reextracts
+    pdf_docx_xlsx_pptx_extractors_produce_expected_hard_units
+    persistent_pdf_search_uses_exact_verification_store_and_combined_capacity
+    verification_capacity_hard_gate_fails_closed_before_publish
+
+test result: FAILED. 0 passed; 9 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.70s
+
+error: test failed, to rerun pass `--test document_extraction`
+     Running tests/gui_search.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/gui_search-5aff052e1fc4922d)
+
+running 2 tests
+test gui_session_searches_metadata_content_and_intersection ... ok
+test gui_session_supports_literal_regex_wildcard_and_case_mode ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.54s
+
+     Running tests/hyper_index.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/hyper_index-8074afd078447076)
+
+running 1 test
+test builds_reopens_and_searches_hyper_index ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/incremental_index.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/incremental_index-07c2c3b5c23dd524)
+
+running 19 tests
+test checkpoint_validation_detects_journal_reset_and_gap ... ok
+test pending_rename_old_prevents_checkpoint_from_advancing_until_new_arrives ... ok
+test frn_tree_updates_directory_descendant_paths_without_rescan ... ok
+test unmatched_rename_new_and_hardlink_change_require_reconciliation ... ok
+test usn_record_v2_parser_is_strict_and_lossless_for_utf16_names ... ok
+test incremental_state_persists_checkpoint_and_pending_rename ... ok
+test latest_delta_falls_back_when_advisory_current_points_to_corruption ... ok
+test delta_overlay_create_rename_delete_and_same_path_replacement_are_exact ... ok
+test reconciliation_repairs_create_modify_rename_and_delete ... ok
+test overlay_created_then_deleted_does_not_leave_tombstone ... ok
+test delta_snapshot_round_trip_and_corruption_detection ... ok
+test compaction_threshold_uses_fifty_thousand_or_two_percent ... ok
+test additive_content_limits_bound_file_enumeration_without_changing_first_batch_api ... ok
+test rename_reuses_base_content_and_content_modify_suppresses_old_hit ... ok
+test same_path_new_file_id_suppresses_old_content_and_exposes_new_content ... ok
+test changed_content_cache_is_reused_and_invalidated_on_modify ... ok
+test bundle_is_commit_point_and_orphan_generations_do_not_replace_old_bundle ... ok
+test corrupt_newest_bundle_or_reference_falls_back_to_previous_valid_bundle ... ok
+test bundle_gc_preserves_references_for_two_valid_fallback_bundles ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.56s
+
+     Running tests/metadata_index.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/metadata_index-77878dc9d77a94db)
+
+running 6 tests
+test duplicate_file_ids_are_rejected ... ok
+test filename_and_path_queries_match_independent_unicode_oracle ... ok
+test metadata_snapshot_rejects_format_and_semantic_mismatch ... ok
+test unix_non_utf8_path_identity_round_trips_even_when_not_searchable ... ok
+test snapshot_round_trip_preserves_results_and_rejects_corruption_and_overwrite ... ok
+test q4_q5_filter_reduces_common_q3_candidates_without_changing_result ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.85s
+
+     Running tests/p0_search.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/p0_search-cdb4e89d3fb174ee)
+
+running 12 tests
+test dense_and_adaptive_global_presence_shortcut_same_zero_hits ... ok
+test logical_line_boundaries_are_hard_boundaries ... ok
+test literal_search_matches_oracle_for_short_long_case_japanese_and_overlaps ... ok
+test rare_anchor_reduces_candidate_blocks_without_changing_results ... ok
+test sparse_anchor_budget_is_never_exceeded_and_fallback_remains_exact ... ok
+test adaptive_presence_reduces_small_corpus_fixed_overhead ... ok
+test serialized_capacity_matches_actual_file_size ... ok
+test deterministic_pseudorandom_substrings_match_naive_oracle ... ok
+test variant_d_actual_q4_q5_substrings_never_false_negative ... ok
+test variant_d_capacity_respects_hard_and_sparse_budgets ... ok
+test adaptive_q4_q5_global_filter_shortcuts_adversarial_zero_hit ... ok
+test adaptive_q4_q5_filters_preserve_oracle_and_reduce_candidates ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.43s
+
+     Running tests/persistent_index.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/persistent_index-b1b31f56386187e7)
+
+running 9 tests
+test unix_non_utf8_relative_path_round_trips_without_loss ... ok
+test publish_reload_preserves_q45_literal_results_and_line_boundaries ... ok
+test persistent_v2_reload_preserves_unicode_regex_and_wildcard_semantics ... ok
+test source_drift_is_explicit_and_checksum_validation_is_available ... ok
+test corrupt_current_and_latest_generation_fall_back_to_previous_valid_generation ... ok
+test publish_next_generation_tracks_parent_and_current ... ok
+test gc_preserves_valid_current_even_when_newer_orphan_generations_exist ... ok
+test gc_keeps_at_least_two_valid_generations_and_never_counts_corrupt_as_fallback ... ok
+test four_mib_controlled_corpus_stays_below_capacity_hard_gate ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.80s
+
+     Running tests/product_lifecycle.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/product_lifecycle-b908c23af880b567)
+
+running 1 test
+test product_init_and_reconcile_drive_real_gui_bundle_lifecycle ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.81s
+
+     Running tests/search_semantics.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/search_semantics-701a316ff8743dbc)
+
+running 6 tests
+test pattern_safety_rejections_are_explicit ... ok
+test unicode_literal_index_matches_naive_oracle ... ok
+test empty_match_end_anchor_reports_original_utf8_end_offset ... ok
+test regex_and_wildcard_use_same_unicode_semantics_and_hard_line_boundaries ... ok
+test unicode_nfc_full_fold_and_original_offsets_are_frozen ... ok
+test mandatory_literal_reduces_regex_and_wildcard_candidates ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.45s
+
+     Running tests/windows_document_helper.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/windows_document_helper-cd5edb2ce0c8db85)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/windows_watch.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/windows_watch-1972d16e8c22d8ec)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests personalrag_v2
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: 1 target failed:
+    `--test document_extraction`

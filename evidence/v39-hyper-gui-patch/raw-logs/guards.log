@@ -1,0 +1,35 @@
+## test failure breakdown:
+     Running tests/document_extraction.rs (/home/shinsuke/.cache/remotellm-cargo-target/personalrag-ddfea38866a3/debug/deps/document_extraction-12f081aa4d720ed1)	test result: FAILED. 0 passed; 9 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.70s
+
+## per-target results:
+     Running unittests src/lib.rs (personalrag_v2-299ebb72a38eaf4e) -> test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.47s
+     Running tests/document_extraction.rs (document_extraction-12f081aa4d720ed1) -> test result: FAILED. 0 passed; 9 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.70s
+     Running tests/gui_search.rs (gui_search-5aff052e1fc4922d) -> test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.54s
+     Running tests/hyper_index.rs (hyper_index-8074afd078447076) -> test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/incremental_index.rs (incremental_index-07c2c3b5c23dd524) -> test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.56s
+     Running tests/metadata_index.rs (metadata_index-77878dc9d77a94db) -> test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.85s
+     Running tests/p0_search.rs (p0_search-cdb4e89d3fb174ee) -> test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.43s
+     Running tests/persistent_index.rs (persistent_index-b1b31f56386187e7) -> test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.80s
+     Running tests/product_lifecycle.rs (product_lifecycle-b908c23af880b567) -> test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.81s
+     Running tests/search_semantics.rs (search_semantics-701a316ff8743dbc) -> test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.45s
+
+## diff guard a33a32a8..HEAD (src/ + Cargo only):
+A	src/bin/hyper_bench.rs
+M	src/bin/personalrag_gui.rs
+M	src/gui.rs
+A	src/hyper.rs
+A	src/hyper_doc.rs
+M	src/lib.rs
+A	src/simd.rs
+M	src/windows_watch.rs
+## Cargo/tests/manifest modified vs 9db5377^? (should be 0):
+0
+
+## manifest verification:
+Mismatch: ./src/bin/hyper_bench.rs expected=34a678deb89e9d180faaa75ddba7a897e70ebf3f251a40f3a0c1aa0b2d95b716 actual=0fe88652e9088782947d61676c9203ed0558b239c1c6e168f7138e69c4dbbd0b
+Mismatch: ./src/bin/personalrag_gui.rs expected=d449fead482a59b0ea0c07630ac61ee81c3439ac7a1c0b9ff2a8e58469b8e8dd actual=7cf0e8e33956a91254cc1e3ba2d34a61c6b1fe56bb1664a249220895d9a8a679
+Mismatch: ./src/gui.rs expected=39c6a90e83baf0304a810b15f7c91011d209b185724253c7bb3ec05350aac685 actual=9318c620c4b8100502d25b0c22875eec77a62e43167de994bf4278170835a2f2
+Mismatch: ./src/hyper.rs expected=2982de0ee71396390c670fc22a4b57242eccf705badc593dab0c902dd7840e45 actual=c4c0ba7862a13145c148923f643ec4fdfb39c98e80bb8ce08aa42f514ae463e7
+Mismatch: ./src/simd.rs expected=64f1ee57a0bf3652ff4621c39e663200c5c58ad1aca2882b62ae3a6f07a7da90 actual=24cc32483dfb4a03a1fcd187214d9060af04ddd378148745ce802bcd0446d00c
+Mismatch: ./src/windows_watch.rs expected=39320e6311c429869cd81389629d293cebeac0e9329e82bd6de1cc90d6f5c2d2 actual=1825a4cf5b30ec72ca2d21860f9ec08b2f1622f21b37f27e6e8cc1a3402217b4
+SOURCE_MANIFEST verification failed: 6 problem(s)
