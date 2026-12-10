@@ -37,9 +37,11 @@ fn parse_args() -> Result<GuiArgs, String> {
             other => return Err(format!("unknown argument: {other}\n\n{}", usage())),
         }
     }
+    let root = root.unwrap_or_else(|| PathBuf::from(r"C:\"));
+    let store = store.or_else(|| default_store(&root)).ok_or_else(usage)?;
     Ok(GuiArgs {
-        root: root.or_else(default_root).ok_or_else(usage)?,
-        store: store.or_else(default_store).ok_or_else(usage)?,
+        root,
+        store,
         extractor,
     })
 }
@@ -50,17 +52,22 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Double-click convenience: index the user's Documents folder by default.
-fn default_root() -> Option<PathBuf> {
-    home_dir().map(|home| home.join("Documents"))
-}
-
 /// Keep the index out of the user's document tree: %LOCALAPPDATA%\PersonalRag\store.
-fn default_store() -> Option<PathBuf> {
+fn default_store(root: &std::path::Path) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let default_root = std::path::Path::new(r"C:\");
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| home_dir().map(|home| home.join(".local/share")))
-        .map(|base| base.join("PersonalRag").join("store"))
+        .map(|base| {
+            let store = base.join("PersonalRag").join("store");
+            if root == default_root {
+                return store;
+            }
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            root.hash(&mut hasher);
+            store.join(format!("root-{:016x}", hasher.finish()))
+        })
 }
 
 fn usage() -> String {
@@ -69,8 +76,8 @@ fn usage() -> String {
         "Usage: personalrag-v2-gui --root <indexed-root> --store <index-store> ",
         "[--pdftotext <path>] [--unzip <path>] [--zstd <path>]\n",
         "PERSONALRAG_ROOT and PERSONALRAG_STORE may be used instead of --root/--store.\n",
-        "When both are omitted, defaults are used: root = %USERPROFILE%\\Documents, ",
-        "store = %LOCALAPPDATA%\\PersonalRag\\store (double-click launch supported)."
+        "Without --root, search C: and folders added in PersonalRag.\n",
+        "With --root, use the PersonalRag index in --store (default: %LOCALAPPDATA%\\PersonalRag\\store)."
     )
     .to_string()
 }
@@ -101,20 +108,27 @@ fn main() {
 }
 
 #[cfg(windows)]
+#[path = "personalrag_gui/scan.rs"]
+mod scan;
+
+#[cfg(windows)]
 mod windows_ui {
-    use super::GuiArgs;
-    use personalrag_v2::windows_watch::WatchEvent;
-    use personalrag_v2::windows_watch::live::DirectoryChangesWatcher;
+    use super::{GuiArgs, scan};
+    use personalrag_v2::content_index::ContentIndex;
+    use personalrag_v2::extraction::ExtractorConfig;
     use personalrag_v2::gui::{
-        GuiContentMode, GuiFileScope, GuiIndexStatus, GuiResultRow, GuiSearchRequest,
-        GuiSearchResponse, GuiSearchSession, format_file_size, format_modified_ns_utc,
+        GuiContentMode, GuiFileScope, GuiResultRow, GuiSearchRequest, GuiSearchResponse,
+        format_file_size, format_modified_ns_utc,
     };
     use std::ffi::c_void;
     use std::mem;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
-    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Sender};
     use std::thread;
+    use std::time::Duration;
 
     type Bool = i32;
     type Uint = u32;
@@ -163,13 +177,14 @@ mod windows_ui {
     const WM_SIZE: Uint = 0x0005;
     const WM_SETFOCUS: Uint = 0x0007;
     const WM_COMMAND: Uint = 0x0111;
+    const WM_KEYDOWN: Uint = 0x0100;
+    const VK_F5: usize = 0x74;
     const WM_TIMER: Uint = 0x0113;
     const WM_NOTIFY: Uint = 0x004e;
     const WM_NCDESTROY: Uint = 0x0082;
     const WM_SETFONT: Uint = 0x0030;
-    const WM_APP_SEARCH_DONE: Uint = 0x8001;
-    const WM_APP_RELOAD_DONE: Uint = 0x8002;
-    const WM_APP_DELTA_APPLIED: Uint = 0x8003;
+    const WM_APP_CONTENT_STATUS: Uint = 0x8004;
+    const WM_APP_CONTENT_SEARCH: Uint = 0x8005;
 
     const EN_CHANGE: u16 = 0x0300;
     const BN_CLICKED: u16 = 0;
@@ -215,6 +230,10 @@ mod windows_ui {
     const ID_REVEAL: usize = 1010;
     const ID_RELOAD: usize = 1011;
     const ID_MORE: usize = 1014;
+    const ID_ADD_FOLDER: usize = 1015;
+    const ID_REMOVE_FOLDER: usize = 1017;
+    const ID_WHOLE_WORD: usize = 1016;
+    const ID_FILENAME_REGEX: usize = 1018;
     const SEARCH_TIMER: usize = 1;
     const SEARCH_DEBOUNCE_MS: Uint = 10;
 
@@ -391,6 +410,13 @@ mod windows_ui {
 
     #[link(name = "shell32")]
     unsafe extern "system" {
+        fn SHBrowseForFolderW(info: *mut BrowseInfo) -> *mut c_void;
+        fn SHGetPathFromIDListEx(
+            item: *const c_void,
+            path: *mut u16,
+            size: u32,
+            flags: u32,
+        ) -> Bool;
         fn ShellExecuteW(
             hwnd: Hwnd,
             operation: *const u16,
@@ -401,22 +427,28 @@ mod windows_ui {
         ) -> *mut c_void;
     }
 
-    struct LaunchContext {
-        session: Option<GuiSearchSession>,
-        status: Option<GuiIndexStatus>,
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, mode: u32) -> i32;
+        fn CoUninitialize();
+        fn CoTaskMemFree(ptr: *mut c_void);
     }
 
-    enum WorkerCommand {
-        Search(u64, GuiSearchRequest),
-        Reload(u64),
-        ApplyWatchEvents(Vec<WatchEvent>),
-        Quit,
+    #[repr(C)]
+    struct BrowseInfo {
+        owner: Hwnd,
+        root: *const c_void,
+        display_name: *mut u16,
+        title: *const u16,
+        flags: u32,
+        callback: *const c_void,
+        parameter: isize,
+        image: i32,
     }
 
     enum WorkerResponse {
-        Search(u64, Result<GuiSearchResponse, String>),
-        Reload(u64, Result<GuiIndexStatus, String>),
-        DeltaApplied(GuiIndexStatus),
+        ContentStatus(String, bool),
+        ContentSearch(u64, Result<(GuiSearchResponse, bool), String>),
     }
 
     struct AppState {
@@ -434,23 +466,24 @@ mod windows_ui {
         reveal_button: Hwnd,
         reload_button: Hwnd,
         more_button: Hwnd,
-        worker: Sender<WorkerCommand>,
+        add_folder: Hwnd,
+        remove_folder: Hwnd,
+        whole_word: Hwnd,
+        filename_regex: Hwnd,
+        more_results: bool,
+        content_status: Hwnd,
+        content_worker: DesktopContent,
+        showing_content: bool,
+        root: PathBuf,
+        store: PathBuf,
         next_request: u64,
         latest_request: u64,
         max_files: usize,
         rows: Vec<GuiResultRow>,
-        index_status: GuiIndexStatus,
-        _watcher: Option<DirectoryChangesWatcher>,
     }
 
     pub fn run(args: GuiArgs) -> Result<(), String> {
-        let session = GuiSearchSession::load(&args.root, &args.store, args.extractor)
-            .map_err(|error| error.to_string())?;
-        let status = session.status();
-        let launch = Box::new(LaunchContext {
-            session: Some(session),
-            status: Some(status),
-        });
+        let launch = Box::new(Some(args));
 
         unsafe {
             let common = InitCommonControlsEx {
@@ -465,7 +498,7 @@ mod windows_ui {
                 return Err(last_error("GetModuleHandleW"));
             }
             let class_name = wide("PersonalRagV2GuiWindow");
-            let title = wide("PersonalRag V3.2 — Hyper SIMD + Live Delta");
+            let title = wide("PersonalRag — Files and content");
             let class = WndClassExW {
                 cb_size: mem::size_of::<WndClassExW>() as Uint,
                 style: 0,
@@ -514,6 +547,10 @@ mod windows_ui {
                 if result == 0 {
                     break;
                 }
+                if msg.message == WM_KEYDOWN && msg.w_param == VK_F5 {
+                    SendMessageW(hwnd, WM_COMMAND, ID_RELOAD, 0);
+                    continue;
+                }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -538,22 +575,16 @@ mod windows_ui {
         match msg {
             WM_CREATE => {
                 let create = unsafe { &*(l_param as *const CreateStructW) };
-                let launch = unsafe { &mut *create.create_params.cast::<LaunchContext>() };
-                let Some(session) = launch.session.take() else {
-                    show_error("PersonalRag V2", "GUI launch session was already consumed");
-                    return -1;
-                };
-                let Some(status) = launch.status.take() else {
-                    show_error("PersonalRag V2", "GUI launch status was already consumed");
-                    return -1;
-                };
-                match unsafe { initialize_window(hwnd, session, status) } {
+                let launch = unsafe { &mut *create.create_params.cast::<Option<GuiArgs>>() };
+                let Some(args) = launch.take() else { return -1 };
+                match unsafe { initialize_window(hwnd, args) } {
                     Ok(state) => {
                         let state = Box::into_raw(Box::new(state));
                         unsafe {
                             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as Lparam);
                             layout(hwnd, &*state);
                             SetFocus((*state).file_edit);
+                            schedule_search(hwnd);
                         }
                         0
                     }
@@ -576,30 +607,35 @@ mod windows_ui {
                 0
             }
             WM_COMMAND => {
+                let id = w_param & 0xffff;
+                let notification = ((w_param >> 16) & 0xffff) as u16;
+                if matches!(id, ID_ADD_FOLDER | ID_REMOVE_FOLDER) && notification == BN_CLICKED {
+                    unsafe { configure_folder(hwnd, id == ID_REMOVE_FOLDER) };
+                    return 0;
+                }
                 if let Some(state) = unsafe { state_mut(hwnd) } {
-                    let id = w_param & 0xffff;
-                    let notification = ((w_param >> 16) & 0xffff) as u16;
                     match (id, notification) {
                         (ID_FILE_EDIT | ID_CONTENT_EDIT, EN_CHANGE) => {
                             state.max_files = personalrag_v2::gui::GUI_FIRST_BATCH_FILES;
+                            state.latest_request = state.next_request.saturating_add(1);
                             unsafe { schedule_search(hwnd) };
                         }
-                        (ID_PATH_CHECK | ID_CASE_CHECK, BN_CLICKED)
+                        (
+                            ID_PATH_CHECK | ID_CASE_CHECK | ID_WHOLE_WORD | ID_FILENAME_REGEX,
+                            BN_CLICKED,
+                        )
                         | (ID_MODE_COMBO, CBN_SELCHANGE) => {
                             state.max_files = personalrag_v2::gui::GUI_FIRST_BATCH_FILES;
                             unsafe { submit_search(hwnd, state) };
                         }
                         (ID_OPEN, BN_CLICKED) => unsafe { open_selected(state) },
                         (ID_REVEAL, BN_CLICKED) => unsafe { reveal_selected(state) },
-                        (ID_RELOAD, BN_CLICKED) => unsafe { submit_reload(state) },
-                        (ID_MORE, BN_CLICKED) => {
-                            let visible_upper_bound = state
-                                .index_status
-                                .metadata_records
-                                .saturating_add(state.index_status.delta_changes)
-                                .max(personalrag_v2::gui::GUI_FIRST_BATCH_FILES);
-                            state.max_files =
-                                state.max_files.saturating_mul(2).min(visible_upper_bound);
+                        (ID_RELOAD, BN_CLICKED) => {
+                            let _ = state.content_worker.refresh.try_send(());
+                            unsafe { submit_search(hwnd, state) };
+                        }
+                        (ID_MORE, BN_CLICKED) if state.more_results => {
+                            state.max_files = state.max_files.saturating_mul(2);
                             unsafe { submit_search(hwnd, state) };
                         }
                         _ => {}
@@ -635,58 +671,33 @@ mod windows_ui {
                 }
                 0
             }
-            WM_APP_SEARCH_DONE => {
+            WM_APP_CONTENT_STATUS => {
                 let response = unsafe { Box::from_raw(l_param as *mut WorkerResponse) };
                 if let Some(state) = unsafe { state_mut(hwnd) }
-                    && let WorkerResponse::Search(request_id, result) = *response
-                    && request_id >= state.latest_request
+                    && let WorkerResponse::ContentStatus(status, completed) = *response
                 {
-                    state.latest_request = request_id;
+                    unsafe { set_text(state.content_status, &status) };
+                    if completed {
+                        unsafe { submit_search(hwnd, state) };
+                    }
+                }
+                0
+            }
+            WM_APP_CONTENT_SEARCH => {
+                let response = unsafe { Box::from_raw(l_param as *mut WorkerResponse) };
+                if let Some(state) = unsafe { state_mut(hwnd) }
+                    && let WorkerResponse::ContentSearch(request, result) = *response
+                    && request == state.latest_request
+                {
+                    let result = result.map(|(rows, more)| {
+                        state.more_results = more;
+                        rows
+                    });
                     unsafe { apply_search_response(state, result) };
                 }
                 0
             }
-            WM_APP_RELOAD_DONE => {
-                let response = unsafe { Box::from_raw(l_param as *mut WorkerResponse) };
-                if let Some(state) = unsafe { state_mut(hwnd) }
-                    && let WorkerResponse::Reload(request_id, result) = *response
-                    && request_id >= state.latest_request
-                {
-                    state.latest_request = request_id;
-                    match result {
-                        Ok(status) => {
-                            state.index_status = status;
-                            unsafe { submit_search(hwnd, state) };
-                        }
-                        Err(error) => unsafe {
-                            set_text(state.status, &format!("Reload failed: {error}"))
-                        },
-                    }
-                }
-                0
-            }
-            WM_APP_DELTA_APPLIED => {
-                let response = unsafe { Box::from_raw(l_param as *mut WorkerResponse) };
-                if let Some(state) = unsafe { state_mut(hwnd) }
-                    && let WorkerResponse::DeltaApplied(status) = *response
-                {
-                    state.index_status = status;
-                    let has_query = unsafe {
-                        GetWindowTextLengthW(state.file_edit) > 0
-                            || GetWindowTextLengthW(state.content_edit) > 0
-                    };
-                    if has_query {
-                        unsafe { submit_search(hwnd, state) };
-                    } else {
-                        unsafe { update_idle_status(state) };
-                    }
-                }
-                0
-            }
             WM_DESTROY => {
-                if let Some(state) = unsafe { state_mut(hwnd) } {
-                    let _ = state.worker.send(WorkerCommand::Quit);
-                }
                 unsafe { PostQuitMessage(0) };
                 0
             }
@@ -704,11 +715,7 @@ mod windows_ui {
         }
     }
 
-    unsafe fn initialize_window(
-        hwnd: Hwnd,
-        session: GuiSearchSession,
-        index_status: GuiIndexStatus,
-    ) -> Result<AppState, String> {
+    unsafe fn initialize_window(hwnd: Hwnd, args: GuiArgs) -> Result<AppState, String> {
         let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) as Hfont };
         let instance = unsafe { GetModuleHandleW(null()) };
         let static_class = wide("STATIC");
@@ -818,7 +825,7 @@ mod windows_ui {
                 hwnd,
                 instance,
                 &button_class,
-                "Reload index",
+                "Refresh",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                 ID_RELOAD,
             )
@@ -831,6 +838,47 @@ mod windows_ui {
                 "More",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                 ID_MORE,
+            )
+        }?;
+        let option_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
+        let add_folder = unsafe {
+            child_with_id(
+                hwnd,
+                instance,
+                &button_class,
+                "Add folder…",
+                option_style | BS_PUSHBUTTON,
+                ID_ADD_FOLDER,
+            )
+        }?;
+        let remove_folder = unsafe {
+            child_with_id(
+                hwnd,
+                instance,
+                &button_class,
+                "Remove folder…",
+                option_style | BS_PUSHBUTTON,
+                ID_REMOVE_FOLDER,
+            )
+        }?;
+        let whole_word = unsafe {
+            child_with_id(
+                hwnd,
+                instance,
+                &button_class,
+                "Whole word",
+                option_style | BS_AUTOCHECKBOX,
+                ID_WHOLE_WORD,
+            )
+        }?;
+        let filename_regex = unsafe {
+            child_with_id(
+                hwnd,
+                instance,
+                &button_class,
+                "Filename regex",
+                option_style | BS_AUTOCHECKBOX,
+                ID_FILENAME_REGEX,
             )
         }?;
         let results = unsafe {
@@ -885,6 +933,16 @@ mod windows_ui {
                 ID_STATUS,
             )
         }?;
+        let content_status = unsafe {
+            child(
+                hwnd,
+                instance,
+                &static_class,
+                "Preparing content index…",
+                WS_CHILD | WS_VISIBLE,
+                0,
+            )
+        };
 
         for control in [
             file_label,
@@ -898,21 +956,17 @@ mod windows_ui {
             reveal_button,
             reload_button,
             more_button,
+            add_folder,
+            remove_folder,
+            whole_word,
+            filename_regex,
             results,
             preview,
             status,
+            content_status,
         ] {
             unsafe { SendMessageW(control, WM_SETFONT, font as Wparam, TRUE as Lparam) };
         }
-
-        let (sender, receiver) = mpsc::channel::<WorkerCommand>();
-        let watch_sender = sender.clone();
-        let watcher = DirectoryChangesWatcher::start(&index_status.root, move |events| {
-            let _ = watch_sender.send(WorkerCommand::ApplyWatchEvents(events));
-        })
-        .ok();
-        let worker_hwnd = hwnd as usize;
-        thread::spawn(move || worker_loop(worker_hwnd as Hwnd, session, receiver));
 
         let state = AppState {
             file_label,
@@ -925,69 +979,112 @@ mod windows_ui {
             results,
             preview,
             status,
+            content_status,
             open_button,
             reveal_button,
             reload_button,
             more_button,
-            worker: sender,
+            add_folder,
+            remove_folder,
+            whole_word,
+            filename_regex,
+            more_results: false,
+            content_worker: DesktopContent::start(
+                hwnd,
+                args.root.clone(),
+                args.store.clone(),
+                args.extractor,
+            ),
+            showing_content: false,
+            root: args.root,
+            store: args.store,
             next_request: 0,
             latest_request: 0,
             max_files: personalrag_v2::gui::GUI_FIRST_BATCH_FILES,
             rows: Vec::new(),
-            index_status,
-            _watcher: watcher,
         };
-        unsafe { update_idle_status(&state) };
         Ok(state)
     }
 
-    fn worker_loop(hwnd: Hwnd, mut session: GuiSearchSession, receiver: Receiver<WorkerCommand>) {
-        let mut pending: Option<WorkerCommand> = None;
-        loop {
-            let command = match pending.take() {
-                Some(cmd) => cmd,
-                None => match receiver.recv() {
-                    Ok(cmd) => cmd,
-                    Err(_) => break,
-                },
-            };
-            match command {
-                WorkerCommand::Search(request_id, request) => {
-                    let result = session.search(&request).map_err(|error| error.to_string());
-                    post_worker_response(
-                        hwnd,
-                        WM_APP_SEARCH_DONE,
-                        WorkerResponse::Search(request_id, result),
-                    );
-                }
-                WorkerCommand::Reload(request_id) => {
-                    let result = session.reload().map_err(|error| error.to_string());
-                    post_worker_response(
-                        hwnd,
-                        WM_APP_RELOAD_DONE,
-                        WorkerResponse::Reload(request_id, result),
-                    );
-                }
-                WorkerCommand::ApplyWatchEvents(mut batch) => {
-                    while let Ok(next_cmd) = receiver.try_recv() {
-                        match next_cmd {
-                            WorkerCommand::ApplyWatchEvents(more) => batch.extend(more),
-                            other => {
-                                pending = Some(other);
-                                break;
-                            }
+    struct DesktopContent {
+        search: Sender<(u64, GuiSearchRequest, bool, bool)>,
+        refresh: mpsc::SyncSender<()>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl DesktopContent {
+        fn start(hwnd: Hwnd, root: PathBuf, store: PathBuf, extractor: ExtractorConfig) -> Self {
+            let hwnd = hwnd as usize;
+            let (search, receiver) = mpsc::channel::<(u64, GuiSearchRequest, bool, bool)>();
+            let (refresh, requests) = mpsc::sync_channel(1);
+            let stop = Arc::new(AtomicBool::new(false));
+            let writer_stop = Arc::clone(&stop);
+            let search_store = store.clone();
+            thread::spawn(move || {
+                let mut index = None;
+                while let Ok(mut request) = receiver.recv() {
+                    while let Ok(newer) = receiver.try_recv() {
+                        request = newer;
+                    }
+                    let (id, query, regex, whole_word) = request;
+                    let result = (|| {
+                        if index.is_none() {
+                            index = Some(ContentIndex::open(&search_store)?);
                         }
-                    }
-                    if let Ok(true) = session.apply_watch_events(&batch) {
+                        let index = index.as_ref().expect("search connection");
+                        if query.content_query.is_empty() {
+                            index.search_names(&query, regex, whole_word)
+                        } else {
+                            index.search(&query, regex)
+                        }
+                    })()
+                    .map_err(|error| error.to_string());
+                    post_worker_response(
+                        hwnd as Hwnd,
+                        WM_APP_CONTENT_SEARCH,
+                        WorkerResponse::ContentSearch(id, result),
+                    );
+                }
+            });
+            thread::spawn(move || {
+                while !writer_stop.load(Ordering::Relaxed) {
+                    let publish = |message: String, completed| {
                         post_worker_response(
-                            hwnd,
-                            WM_APP_DELTA_APPLIED,
-                            WorkerResponse::DeltaApplied(session.status()),
-                        );
+                            hwnd as Hwnd,
+                            WM_APP_CONTENT_STATUS,
+                            WorkerResponse::ContentStatus(message, completed),
+                        )
+                    };
+                    publish("Indexing files and content…".into(), false);
+                    let result =
+                        scan::scan_content(&root, &store, &extractor, &writer_stop, &publish);
+                    let interval = match result {
+                        Ok(true) => Duration::from_secs(180),
+                        Ok(false) => Duration::from_secs(20),
+                        Err(error) => {
+                            publish(format!("Content index paused: {error}"), false);
+                            Duration::from_secs(20)
+                        }
+                    };
+                    if matches!(
+                        requests.recv_timeout(interval),
+                        Err(mpsc::RecvTimeoutError::Disconnected)
+                    ) {
+                        break;
                     }
                 }
-                WorkerCommand::Quit => break,
+            });
+            Self {
+                search,
+                refresh,
+                stop,
             }
+        }
+    }
+
+    impl Drop for DesktopContent {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
         }
     }
 
@@ -1004,6 +1101,75 @@ mod windows_ui {
             KillTimer(hwnd, SEARCH_TIMER);
             SetTimer(hwnd, SEARCH_TIMER, SEARCH_DEBOUNCE_MS, null_mut());
         }
+    }
+
+    unsafe fn configure_folder(hwnd: Hwnd, remove: bool) {
+        use std::os::windows::ffi::OsStringExt;
+        let title = wide(if remove {
+            "Choose a registered folder to remove from the index"
+        } else {
+            "Choose a folder to include in the index"
+        });
+        let mut display_name = [0_u16; 260];
+        let mut info = BrowseInfo {
+            owner: hwnd,
+            root: null(),
+            display_name: display_name.as_mut_ptr(),
+            title: title.as_ptr(),
+            flags: 0x0001 | 0x0040,
+            callback: null(),
+            parameter: 0,
+            image: 0,
+        };
+        if unsafe { CoInitializeEx(null_mut(), 2) } < 0 {
+            if let Some(state) = unsafe { state(hwnd) } {
+                unsafe { set_text(state.status, "Could not initialize the folder picker.") };
+            }
+            return;
+        }
+        let item = unsafe { SHBrowseForFolderW(&mut info) };
+        let mut path = vec![0_u16; 32_768];
+        let selected = !item.is_null()
+            && unsafe { SHGetPathFromIDListEx(item, path.as_mut_ptr(), path.len() as u32, 0) } != 0;
+        unsafe {
+            CoTaskMemFree(item);
+            CoUninitialize();
+        }
+        if !selected {
+            return;
+        }
+        let Some(state) = (unsafe { state(hwnd) }) else {
+            return;
+        };
+        let length = path.iter().position(|ch| *ch == 0).unwrap_or(path.len());
+        let path = PathBuf::from(std::ffi::OsString::from_wide(&path[..length]));
+        let result = (|| -> std::io::Result<_> {
+            let mut folders = scan::folders(&state.store)?;
+            if remove {
+                let Some(i) = folders.iter().position(|folder| *folder == path) else {
+                    return Ok("This folder is not registered as an extra scope.");
+                };
+                folders.remove(i);
+            } else {
+                if path == state.root || folders.contains(&path) {
+                    return Ok("This folder is already in scope.");
+                }
+                folders.push(path);
+            }
+            scan::save_folders(&state.store, &folders)?;
+            let _ = state.content_worker.refresh.try_send(());
+            Ok(if remove {
+                "Folder removed. Index refresh queued."
+            } else {
+                "Folder added. Index refresh queued."
+            })
+        })();
+        unsafe {
+            set_text(
+                state.status,
+                &result.map_or_else(|error| error.to_string(), str::to_owned),
+            )
+        };
     }
 
     unsafe fn submit_search(hwnd: Hwnd, state: &mut AppState) {
@@ -1030,27 +1196,25 @@ mod windows_ui {
                 == BST_CHECKED,
             max_files: state.max_files,
         };
-        unsafe { set_text(state.status, "Searching…") };
+        state.showing_content = !request.content_query.is_empty();
+        state.more_results = false;
+        let filename_regex =
+            unsafe { SendMessageW(state.filename_regex, BM_GETCHECK, 0, 0) } == BST_CHECKED;
+        let whole_word =
+            unsafe { SendMessageW(state.whole_word, BM_GETCHECK, 0, 0) } == BST_CHECKED;
+        let label = if state.showing_content {
+            "Searching saved content…"
+        } else {
+            "Searching file index…"
+        };
+        unsafe { set_text(state.status, label) };
         if state
-            .worker
-            .send(WorkerCommand::Search(request_id, request))
+            .content_worker
+            .search
+            .send((request_id, request, filename_regex, whole_word))
             .is_err()
         {
-            unsafe { set_text(state.status, "Search worker is not available") };
-        }
-    }
-
-    unsafe fn submit_reload(state: &mut AppState) {
-        state.next_request = state.next_request.saturating_add(1);
-        let request_id = state.next_request;
-        state.latest_request = request_id;
-        unsafe { set_text(state.status, "Reloading index bundle…") };
-        if state
-            .worker
-            .send(WorkerCommand::Reload(request_id))
-            .is_err()
-        {
-            unsafe { set_text(state.status, "Search worker is not available") };
+            unsafe { apply_search_response(state, Err("Search worker is not available".into())) };
         }
     }
 
@@ -1068,17 +1232,22 @@ mod windows_ui {
                 } else {
                     format!("{:.2} ms", elapsed_us / 1000.0)
                 };
+                let more = if state.more_results {
+                    " · More available"
+                } else {
+                    ""
+                };
+                let index = if state.showing_content {
+                    "Saved content"
+                } else {
+                    "File index"
+                };
                 unsafe {
                     set_text(
                         state.status,
                         &format!(
-                            "{} files · {} · limit {} · gen {} · indexed {} · delta {}",
-                            response.stats.returned_files,
-                            time_str,
-                            state.max_files,
-                            response.stats.bundle_generation,
-                            state.index_status.metadata_records,
-                            state.index_status.delta_changes
+                            "{} results · {time_str} · {index}{more}",
+                            response.stats.returned_files
                         ),
                     )
                 };
@@ -1165,11 +1334,9 @@ mod windows_ui {
     unsafe fn selected_row(state: &AppState) -> Option<&GuiResultRow> {
         let index =
             unsafe { SendMessageW(state.results, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED) };
-        if index < 0 {
-            state.rows.first()
-        } else {
-            state.rows.get(index as usize)
-        }
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| state.rows.get(index))
     }
 
     unsafe fn initialize_columns(list: Hwnd) {
@@ -1280,12 +1447,22 @@ mod windows_ui {
             move_control(state.reveal_button, margin + 80, margin + 70, 128, 28);
             move_control(state.reload_button, margin + 216, margin + 70, 105, 28);
             move_control(state.more_button, margin + 329, margin + 70, 72, 28);
+            move_control(state.add_folder, margin + 409, margin + 70, 94, 28);
+            move_control(state.remove_folder, margin + 511, margin + 70, 106, 28);
+            move_control(state.whole_word, margin + 622, margin + 70, 95, 28);
+            move_control(
+                state.filename_regex,
+                edit_x + edit_w + 124,
+                margin + 34,
+                110,
+                28,
+            );
         }
 
         let status_h = 22;
         let preview_h = (height / 5).clamp(105, 180);
         let list_top = margin + 106;
-        let status_y = height - status_h - margin;
+        let status_y = height - status_h * 2 - margin;
         let preview_y = status_y - preview_h - 6;
         let list_h = (preview_y - list_top - 6).max(120);
         unsafe {
@@ -1298,27 +1475,19 @@ mod windows_ui {
                 preview_h,
             );
             move_control(state.status, margin, status_y, width - margin * 2, status_h);
+            move_control(
+                state.content_status,
+                margin,
+                status_y + status_h,
+                width - margin * 2,
+                status_h,
+            );
             SendMessageW(
                 state.results,
                 LVM_SETCOLUMNWIDTH,
                 1,
                 (width - 700).max(260) as Lparam,
             );
-        }
-    }
-
-    unsafe fn update_idle_status(state: &AppState) {
-        unsafe {
-            set_text(
-                state.status,
-                &format!(
-                    "Ready · bundle {} · metadata {} · delta {} · root {}",
-                    state.index_status.bundle_generation,
-                    state.index_status.metadata_records,
-                    state.index_status.delta_changes,
-                    state.index_status.root.display()
-                ),
-            )
         }
     }
 

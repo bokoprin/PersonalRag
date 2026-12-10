@@ -550,7 +550,7 @@ impl GuiSearchSession {
     }
 }
 
-fn format_gui_match(
+pub(crate) fn format_gui_match(
     relative_path: &Path,
     line_number: u32,
     byte_offset: u32,

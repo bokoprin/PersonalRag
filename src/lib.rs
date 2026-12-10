@@ -2,6 +2,7 @@
 
 pub mod extraction;
 pub mod gui;
+pub mod content_index;
 pub mod hyper;
 pub mod hyper_doc;
 pub mod simd;

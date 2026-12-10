@@ -81,7 +81,11 @@ Windows GUI binary: `personalrag-v2-gui`
 personalrag-v2-gui --root <indexed-root> --store <index-store> [--pdftotext <path>] [--unzip <path>] [--zstd <path>]
 ```
 
-The same paths may be supplied through `PERSONALRAG_ROOT` and `PERSONALRAG_STORE`. The GUI loads the frozen Step 1–5 bundle fail-closed, searches on a background worker, debounces live input, displays filename/path and content results, shows up to three snippets per file, and can open a result or reveal it in Explorer. `More` progressively expands the current result enumeration from the 100-file first batch.
+Double-click the Windows executable to search C: with PersonalRag's own file and content indexes. Use **Add folder** and **Remove folder** to manage additional locations. The app runs independently of Everything. The filename search supports substring matching, quoted terms, `ext:xlsx`, `file:`, `folder:`, `!`, `|`, and filename regex.
+
+The initial scan runs in the background and makes results available as it progresses. Later scans update changed files and drop files no longer in scope. Content searches, including Japanese one- and two-character queries, read the saved index and previews without opening the source files. The index covers supported text/source formats, PDF text, and Office Open XML documents. It uses UTF-8, Unicode BOMs, or Shift JIS for plain text. Password-protected documents, image-only PDFs without a text layer, and unsupported binary formats do not provide searchable text. Directory junctions are listed by name and traversed only when explicitly registered as roots. The database contains extracted text and is stored under `%LOCALAPPDATA%\PersonalRag\store` by default. When combining filename and content, use filename text, a quoted path, `ext:xlsx`, or the filename regex toggle. **Refresh** or F5 reruns the query and queues an index update. **More** expands the initial 100-result view.
+
+Pass `--root` to replace C: with a designated starting folder. `--store` selects the index and folder settings directory. `PERSONALRAG_ROOT` and `PERSONALRAG_STORE` can supply these paths.
 
 Step 6 itself remains frozen. Step 7 stabilization adds product wiring around it without changing Step 1–5 durable identities.
 

@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.97"
 publish = false
 
+[dependencies]
+encoding_rs = "0.8.35"
+rusqlite = { version = "0.38.0", features = ["bundled"] }
+
 [lib]
 name = "personalrag_v2"
 path = "src/lib.rs"
