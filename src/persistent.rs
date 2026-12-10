@@ -154,6 +154,7 @@ pub struct PersistentIndex {
     selected_source_bytes: u64,
     searchable_normalized_bytes: u64,
     files: Vec<PersistentFileEntry>,
+    full_paths: Vec<PathBuf>,
     blocks: Vec<PersistentBlock>,
     filter: PrototypeIndex,
     total_index_bytes: u64,
@@ -418,8 +419,10 @@ impl PersistentIndex {
         let mut assembly_time = Duration::ZERO;
         let mut hits = Vec::new();
         let mut verification_bytes = 0_u64;
-        let mut seen_files = HashSet::new();
-        let mut snippets_per_file = HashMap::<u32, usize>::new();
+        let mut seen_files =
+            HashSet::<u32, crate::content_index::storage::FxBuildHasher>::default();
+        let mut snippets_per_file =
+            HashMap::<u32, usize, crate::content_index::storage::FxBuildHasher>::default();
         let mut matched_locations_seen = 0_usize;
         let normalized_query = normalize_str(query, case_sensitive);
         let needle_bytes = normalized_query.bytes();
@@ -440,10 +443,21 @@ impl PersistentIndex {
                     )
                 })
             });
+        let needle_pure_cjk = !needle_ascii
+            && !needle_bytes.is_empty()
+            && std::str::from_utf8(needle_bytes).is_ok_and(|text| {
+                text.chars().all(|c| {
+                    matches!(c as u32, 0x3000..=0x303F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF)
+                })
+            });
         let matcher = ExactMatcher::new(needle_bytes);
         let mut stop = query.is_empty();
-        let mut open_files = HashMap::<u32, File>::new();
-        let mut metadata_validated = HashSet::<u32>::new();
+        let mut open_files =
+            HashMap::<u32, File, crate::content_index::storage::FxBuildHasher>::default();
+        let mut metadata_validated =
+            HashSet::<u32, crate::content_index::storage::FxBuildHasher>::default();
+        let mut span_buf = Vec::<u8>::with_capacity(64 * 1024);
+        let needle_has_eol = needle_bytes.contains(&b'\n') || needle_bytes.contains(&b'\r');
 
         'blocks: for block_id in candidate_blocks.iter().copied() {
             if stop {
@@ -455,31 +469,113 @@ impl PersistentIndex {
                 }
                 let override_path =
                     overlay.and_then(|value| value.path_overrides.get(&span.file_id));
-                if metadata_validated.insert(span.file_id) {
-                    self.validate_metadata_at(span.file_id, override_path.map(PathBuf::as_path))?;
-                }
-                let entry = &self.files[span.file_id as usize];
-                let relative_path = override_path.map(PathBuf::as_path).unwrap_or(&entry.path);
-                let bytes = self.read_span_bytes(span, relative_path, &mut open_files)?;
+                let need_validate = metadata_validated.insert(span.file_id);
+                self.read_span_bytes_into(
+                    span,
+                    override_path.map(PathBuf::as_path),
+                    need_validate,
+                    &mut open_files,
+                    &mut span_buf,
+                )?;
+                let bytes: &[u8] = &span_buf;
                 verification_bytes = verification_bytes.saturating_add(bytes.len() as u64);
-                // Whole-span SIMD fast reject before line splitting
-                let raw_exact_utf8 = needle_exact_utf8
-                    && std::str::from_utf8(&bytes).is_ok_and(|text| {
-                        crate::unicode::is_byte_preserving_fast_path(text, case_sensitive)
-                    });
-                if raw_exact_utf8 {
-                    if crate::simd::memmem_cs(&bytes, needle_bytes).is_none() {
-                        continue;
+                // Whole-span SIMD fast reject & direct match jump before line splitting
+                let mut raw_exact_utf8 = needle_pure_cjk;
+                let mut direct_jump_first: Option<(usize, bool)> = None;
+                if !needle_bytes.is_empty() {
+                    if needle_pure_cjk {
+                        let Some(first) = crate::simd::memmem_cs(bytes, needle_bytes) else {
+                            continue;
+                        };
+                        if !needle_has_eol {
+                            direct_jump_first = Some((first, true));
+                        }
+                    } else if needle_ascii {
+                        let first = if case_sensitive {
+                            crate::simd::memmem_cs(bytes, needle_bytes)
+                        } else {
+                            crate::simd::memmem_ascii_ci(bytes, needle_bytes)
+                        };
+                        let span_all_ascii = crate::simd::is_all_ascii(bytes);
+                        if first.is_none() && (span_all_ascii || !bytes_may_fold_to_ascii(bytes)) {
+                            continue;
+                        }
+                        if let Some(first_pos) = first
+                            && span_all_ascii
+                            && !needle_has_eol
+                        {
+                            direct_jump_first = Some((first_pos, case_sensitive));
+                        }
+                    } else if needle_exact_utf8
+                        && std::str::from_utf8(bytes).is_ok_and(|text| {
+                            crate::unicode::is_byte_preserving_fast_path(text, case_sensitive)
+                        })
+                    {
+                        raw_exact_utf8 = true;
+                        let Some(first) = crate::simd::memmem_cs(bytes, needle_bytes) else {
+                            continue;
+                        };
+                        if !needle_has_eol {
+                            direct_jump_first = Some((first, true));
+                        }
                     }
-                } else if needle_ascii && crate::simd::is_all_ascii(&bytes) {
-                    let found = if case_sensitive {
-                        crate::simd::memmem_cs(&bytes, needle_bytes).is_some()
-                    } else {
-                        crate::simd::memmem_ascii_ci(&bytes, needle_bytes).is_some()
-                    };
-                    if !found {
-                        continue;
+                }
+                if let Some((mut abs_pos, exact_cs)) = direct_jump_first {
+                    let mut line_num = span.start_line;
+                    let mut scan_from = 0_usize;
+                    let mut cur_line_start = 0_usize;
+                    loop {
+                        while scan_from < abs_pos {
+                            if let Some(nl) = crate::simd::memchr(&bytes[scan_from..abs_pos], b'\n') {
+                                line_num += 1;
+                                scan_from += nl + 1;
+                                cur_line_start = scan_from;
+                            } else {
+                                scan_from = abs_pos;
+                                break;
+                            }
+                        }
+                        if line_num - span.start_line >= span.line_count {
+                            break;
+                        }
+                        let original_position = (abs_pos - cur_line_start) as u32;
+                        matched_locations_seen = matched_locations_seen.saturating_add(1);
+                        let assembly_started = Instant::now();
+                        seen_files.insert(span.file_id);
+                        let snippet_count = snippets_per_file.entry(span.file_id).or_default();
+                        let may_store =
+                            limits.is_none_or(|value| *snippet_count < value.max_snippets_per_file);
+                        if may_store {
+                            hits.push(SearchHit {
+                                file_id: span.file_id,
+                                line_number: line_num,
+                                byte_offset_in_line: original_position,
+                            });
+                            *snippet_count += 1;
+                        }
+                        if let Some(value) = limits {
+                            stop = seen_files.len() >= value.max_files
+                                || matched_locations_seen >= value.max_matches_seen;
+                        }
+                        assembly_time += assembly_started.elapsed();
+                        if stop {
+                            break 'blocks;
+                        }
+                        let next_start = abs_pos + 1;
+                        if next_start + needle_bytes.len() > bytes.len() {
+                            break;
+                        }
+                        let rel = if exact_cs {
+                            crate::simd::memmem_cs(&bytes[next_start..], needle_bytes)
+                        } else {
+                            crate::simd::memmem_ascii_ci(&bytes[next_start..], needle_bytes)
+                        };
+                        let Some(rel) = rel else {
+                            break;
+                        };
+                        abs_pos = next_start + rel;
                     }
+                    continue;
                 }
                 let mut line_number = span.start_line;
                 let mut line_start = 0_usize;
@@ -843,6 +939,68 @@ impl PersistentIndex {
         let mut bytes = vec![0_u8; span_len];
         file.read_exact(&mut bytes)?;
         Ok(bytes)
+    }
+
+    fn read_span_bytes_into(
+        &self,
+        span: &PersistentBlockSpan,
+        override_path: Option<&Path>,
+        validate_meta: bool,
+        open_files: &mut HashMap<u32, File, crate::content_index::storage::FxBuildHasher>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if let Some(verification) = self.verification.as_ref()
+            && verification.has_file(span.file_id)
+        {
+            if validate_meta {
+                self.validate_metadata_at(span.file_id, override_path)?;
+            }
+            let bytes = verification
+                .read_range(span.file_id, span.start, span.end)
+                .map_err(PersistentError::from)?;
+            out.clear();
+            out.extend_from_slice(&bytes);
+            return Ok(());
+        }
+        let span_len = span.end.saturating_sub(span.start) as usize;
+        out.resize(span_len, 0);
+        if let Some(file) = open_files.get_mut(&span.file_id) {
+            file.seek(SeekFrom::Start(span.start))?;
+            file.read_exact(out)?;
+            return Ok(());
+        }
+        let owned_override;
+        let full_path: &Path = if let Some(rel) = override_path {
+            owned_override = self.root.join(rel);
+            &owned_override
+        } else {
+            &self.full_paths[span.file_id as usize]
+        };
+        let mut file = File::open(full_path)?;
+        if validate_meta {
+            let entry = self
+                .files
+                .get(span.file_id as usize)
+                .ok_or(PersistentError::InvalidFormat("file id out of range"))?;
+            let metadata = file.metadata()?;
+            if metadata.len() != entry.selected_bytes {
+                return Err(PersistentError::SourceDrift(full_path.to_path_buf()));
+            }
+            if entry.source_modified_ns != 0
+                && metadata_modified_ns(&metadata) != entry.source_modified_ns
+            {
+                return Err(PersistentError::SourceDrift(full_path.to_path_buf()));
+            }
+        }
+        if span.start != 0 {
+            file.seek(SeekFrom::Start(span.start))?;
+        }
+        file.read_exact(out)?;
+        let entry_bytes = self.files[span.file_id as usize].selected_bytes;
+        if span.end < entry_bytes {
+            open_files.insert(span.file_id, file);
+        }
+        Ok(())
     }
 
     fn validate_metadata(&self, file_id: u32) -> Result<()> {
@@ -1294,6 +1452,7 @@ fn deserialize_production(root: &Path, bytes: &[u8]) -> Result<PersistentIndex> 
         .map(|(i, a)| (a.key, i))
         .collect();
     let q45_bytes = required_section(&section_map, SECTION_Q45)?.len() as u64;
+    let full_paths = files.iter().map(|e| root.join(&e.path)).collect();
     Ok(PersistentIndex {
         root: root.to_path_buf(),
         generation,
@@ -1301,6 +1460,7 @@ fn deserialize_production(root: &Path, bytes: &[u8]) -> Result<PersistentIndex> 
         selected_source_bytes,
         searchable_normalized_bytes,
         files,
+        full_paths,
         blocks,
         filter: PrototypeIndex {
             block_count,
@@ -2034,4 +2194,29 @@ mod format_version_tests {
         let error = deserialize_production(Path::new("."), &bytes).unwrap_err();
         assert!(matches!(error, PersistentError::FormatVersion { found: 1 }));
     }
+}
+
+#[inline]
+fn bytes_may_fold_to_ascii(raw: &[u8]) -> bool {
+    let mut i = 0_usize;
+    let len = raw.len();
+    while i + 1 < len {
+        let b = raw[i];
+        if b >= 0xC3 {
+            let n = raw[i + 1];
+            match b {
+                0xC3 if n == 0x9F => return true,
+                0xC4 if n == 0xB0 => return true,
+                0xC5 if n == 0x89 || n == 0xBF => return true,
+                0xC7 if n == 0xB0 => return true,
+                0xCD if n == 0xBE => return true,
+                0xE1 if n == 0xBA || n == 0xBF => return true,
+                0xE2 if n == 0x84 && i + 2 < len && raw[i + 2] == 0xAA => return true,
+                0xEF if n == 0xAC => return true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
 }

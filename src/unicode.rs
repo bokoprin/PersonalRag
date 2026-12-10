@@ -64,17 +64,39 @@ struct ScalarOrigin {
 }
 
 pub fn normalize_utf8(bytes: &[u8], case_sensitive: bool) -> Option<NormalizedText> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    if byte_preserving_fast_path(text, case_sensitive) {
-        let mut out = bytes.to_vec();
-        if !case_sensitive {
-            out.make_ascii_lowercase();
-        }
+    if crate::simd::is_all_ascii(bytes) {
+        let out = if case_sensitive {
+            bytes.to_vec()
+        } else {
+            let mut v = Vec::with_capacity(bytes.len());
+            crate::simd::fold_ascii_lower_into(bytes, &mut v);
+            v
+        };
         return Some(NormalizedText {
             bytes: out,
             byte_origins: None,
             original_len: bytes.len() as u32,
         });
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some(normalize_str_inner(text, case_sensitive))
+}
+
+fn normalize_str_inner(text: &str, case_sensitive: bool) -> NormalizedText {
+    let bytes = text.as_bytes();
+    if byte_preserving_fast_path(text, case_sensitive) {
+        let out = if case_sensitive {
+            bytes.to_vec()
+        } else {
+            let mut v = Vec::with_capacity(bytes.len());
+            crate::simd::fold_ascii_lower_into(bytes, &mut v);
+            v
+        };
+        return NormalizedText {
+            bytes: out,
+            byte_origins: None,
+            original_len: bytes.len() as u32,
+        };
     }
 
     let mut scalars = Vec::new();
@@ -117,21 +139,40 @@ pub fn normalize_utf8(bytes: &[u8], case_sensitive: bool) -> Option<NormalizedTe
         .iter()
         .enumerate()
         .all(|(position, origin)| *origin as usize == position);
-    Some(NormalizedText {
+    NormalizedText {
         bytes: out,
         byte_origins: (!identity).then_some(origins),
         original_len: bytes.len() as u32,
-    })
+    }
 }
 
 pub fn normalize_str(text: &str, case_sensitive: bool) -> NormalizedText {
-    normalize_utf8(text.as_bytes(), case_sensitive).expect("str is valid UTF-8")
+    normalize_str_inner(text, case_sensitive)
 }
 
 pub fn fold_for_index(bytes: &[u8]) -> Vec<u8> {
-    normalize_utf8(bytes, false)
-        .map(NormalizedText::into_bytes)
-        .unwrap_or_else(|| bytes.iter().map(u8::to_ascii_lowercase).collect())
+    if crate::simd::is_all_ascii(bytes) {
+        let mut out = Vec::with_capacity(bytes.len());
+        crate::simd::fold_ascii_lower_into(bytes, &mut out);
+        return out;
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        if byte_preserving_fast_path(text, false) {
+            let mut out = Vec::with_capacity(bytes.len());
+            crate::simd::fold_ascii_lower_into(bytes, &mut out);
+            return out;
+        }
+        return normalize_utf8(bytes, false)
+            .map(NormalizedText::into_bytes)
+            .unwrap_or_else(|| {
+                let mut out = Vec::with_capacity(bytes.len());
+                crate::simd::fold_ascii_lower_into(bytes, &mut out);
+                out
+            });
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    crate::simd::fold_ascii_lower_into(bytes, &mut out);
+    out
 }
 
 pub fn is_byte_preserving_fast_path(text: &str, case_sensitive: bool) -> bool {
@@ -139,7 +180,7 @@ pub fn is_byte_preserving_fast_path(text: &str, case_sensitive: bool) -> bool {
 }
 
 fn byte_preserving_fast_path(text: &str, case_sensitive: bool) -> bool {
-    if text.is_ascii() {
+    if crate::simd::is_all_ascii(text.as_bytes()) {
         return true;
     }
     let mut previous_non_ascii = None::<u32>;
@@ -149,6 +190,10 @@ fn byte_preserving_fast_path(text: &str, case_sensitive: bool) -> bool {
             continue;
         }
         let cp = ch as u32;
+        if matches!(cp, 0x3000..=0x303F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF) {
+            previous_non_ascii = None;
+            continue;
+        }
         if combining_class(cp) != 0
             || decomposition_mapping(cp).is_some()
             || (!case_sensitive && casefold_mapping(cp).is_some())

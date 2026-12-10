@@ -35,12 +35,112 @@ fn write_len(out: &mut Vec<u8>, mut len: usize) {
 /// Compresses `src` into `out` (appending). Format is LZ4-block-compatible:
 /// token byte `(lit_len_hi << 4) | match_len_lo`, optional extended lengths,
 /// literal bytes, 2-byte little-endian offset, optional extended match length.
+const SMALL_HASH_LOG: usize = 11;
+const SMALL_HASH_SIZE: usize = 1 << SMALL_HASH_LOG;
+
+#[inline]
+fn hash4_small(v: u32) -> usize {
+    ((v.wrapping_mul(2654435761_u32)) >> (32 - SMALL_HASH_LOG)) as usize
+}
+
+fn compress_into_small(src: &[u8], out: &mut Vec<u8>) {
+    let mut table = [0_u16; SMALL_HASH_SIZE];
+    let mut ip = 0_usize;
+    let mut anchor = 0_usize;
+    let limit = src.len() - MFLIMIT;
+    let match_limit = src.len() - LAST_LITERALS;
+
+    while ip < limit {
+        let mut step = 1_usize;
+        let mut search_match_nb = 1_usize << 6;
+        let mut match_pos = 0_usize;
+        let mut found = false;
+
+        while ip < limit {
+            let v = read_u32_le(src, ip);
+            let h = hash4_small(v);
+            let candidate = table[h] as usize;
+            table[h] = ip as u16;
+
+            if ip > candidate && read_u32_le(src, candidate) == v {
+                match_pos = candidate;
+                found = true;
+                break;
+            }
+            ip += step;
+            search_match_nb += 1;
+            step = search_match_nb >> 6;
+        }
+
+        if !found {
+            break;
+        }
+
+        while ip > anchor && match_pos > 0 && src[ip - 1] == src[match_pos - 1] {
+            ip -= 1;
+            match_pos -= 1;
+        }
+
+        let mut match_len = MIN_MATCH;
+        while ip + match_len + 8 <= match_limit {
+            let a = u64::from_ne_bytes(src[ip + match_len..ip + match_len + 8].try_into().unwrap());
+            let b = u64::from_ne_bytes(
+                src[match_pos + match_len..match_pos + match_len + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            let diff = a ^ b;
+            if diff != 0 {
+                #[cfg(target_endian = "little")]
+                let common = (diff.trailing_zeros() / 8) as usize;
+                #[cfg(target_endian = "big")]
+                let common = (diff.leading_zeros() / 8) as usize;
+                match_len += common;
+                break;
+            }
+            match_len += 8;
+        }
+        while ip + match_len < match_limit && src[ip + match_len] == src[match_pos + match_len] {
+            match_len += 1;
+        }
+
+        let lit_len = ip - anchor;
+        let ml_code = match_len - MIN_MATCH;
+        let token = ((lit_len.min(15) as u8) << 4) | (ml_code.min(15) as u8);
+        out.push(token);
+        if lit_len >= 15 {
+            write_len(out, lit_len - 15);
+        }
+        out.extend_from_slice(&src[anchor..ip]);
+        let offset = (ip - match_pos) as u16;
+        out.extend_from_slice(&offset.to_le_bytes());
+        if ml_code >= 15 {
+            write_len(out, ml_code - 15);
+        }
+
+        ip += match_len;
+        anchor = ip;
+        if ip < limit {
+            let prev = ip.saturating_sub(2);
+            table[hash4_small(read_u32_le(src, prev))] = prev as u16;
+        }
+    }
+
+    if anchor < src.len() {
+        emit_last_literals(&src[anchor..], out);
+    }
+}
+
 pub fn compress_into(src: &[u8], out: &mut Vec<u8>) {
     if src.is_empty() {
         return;
     }
     if src.len() < MFLIMIT + 1 {
         emit_last_literals(src, out);
+        return;
+    }
+    if src.len() <= u16::MAX as usize {
+        compress_into_small(src, out);
         return;
     }
 
@@ -184,7 +284,18 @@ pub fn decompress_into(src: &[u8], expected_len: usize, out: &mut Vec<u8>) -> io
                 "truncated lz4 literals",
             ));
         }
-        out.extend_from_slice(&src[ip..ip + lit_len]);
+        if lit_len > 0 {
+            let old_len = out.len();
+            // SAFETY: `out.try_reserve(expected_len)` succeeded and `old_len + lit_len <= expected_len <= out.capacity()`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr().add(ip),
+                    out.as_mut_ptr().add(old_len),
+                    lit_len,
+                );
+                out.set_len(old_len + lit_len);
+            }
+        }
         ip += lit_len;
 
         if ip >= len {
@@ -229,17 +340,43 @@ pub fn decompress_into(src: &[u8], expected_len: usize, out: &mut Vec<u8>) -> io
                 "lz4 match exceeds output size",
             ));
         }
-        let start = out.len() - offset;
+        let old_len = out.len();
+        let start = old_len - offset;
         if offset >= match_len {
-            // Non-overlapping fast bulk copy
-            let old_len = out.len();
-            out.resize(old_len + match_len, 0);
-            out.copy_within(start..start + match_len, old_len);
+            // SAFETY: `out.try_reserve(expected_len)` succeeded and `old_len + match_len <= expected_len <= out.capacity()`,
+            // and `start + match_len <= old_len` so source and destination do not overlap.
+            unsafe {
+                let ptr = out.as_mut_ptr();
+                std::ptr::copy_nonoverlapping(ptr.add(start), ptr.add(old_len), match_len);
+                out.set_len(old_len + match_len);
+            }
+        } else if offset == 1 {
+            // Fast RLE memset for single-byte repetition
+            let b = out[start];
+            // SAFETY: capacity verified above.
+            unsafe {
+                let ptr = out.as_mut_ptr();
+                std::ptr::write_bytes(ptr.add(old_len), b, match_len);
+                out.set_len(old_len + match_len);
+            }
         } else {
-            // Overlapping RLE-style copy
-            for i in 0..match_len {
-                let b = out[start + i];
-                out.push(b);
+            // Doubling non-overlapping chunk copy for overlapping matches
+            // SAFETY: capacity verified above; each iteration copies at most `copied` bytes from initialized region.
+            unsafe {
+                let ptr = out.as_mut_ptr();
+                let mut written = 0_usize;
+                let mut chunk = offset;
+                while written < match_len {
+                    let to_copy = chunk.min(match_len - written);
+                    std::ptr::copy_nonoverlapping(
+                        ptr.add(start),
+                        ptr.add(old_len + written),
+                        to_copy,
+                    );
+                    written += to_copy;
+                    chunk <<= 1;
+                }
+                out.set_len(old_len + match_len);
             }
         }
     }

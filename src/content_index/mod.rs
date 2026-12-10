@@ -6,10 +6,11 @@
 //! - `query`: Pre-compiled filename/content query matchers with SIMD exact verification
 //! - `storage`: Lock-free atomic binary snapshot (`PRV4CNT1`) with delta-varint posting lists
 
+mod codec;
 pub mod compress;
 mod decoder;
 mod query;
-mod storage;
+pub(crate) mod storage;
 
 pub use decoder::supports_content;
 
@@ -43,6 +44,22 @@ pub struct ContentSource {
 pub struct ContentProgress {
     pub visited: usize,
     pub skipped: usize,
+}
+
+
+#[inline]
+fn split_parent_name(full: &str) -> (&str, &str) {
+    let trimmed = full.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return (full, full);
+    }
+    match trimmed.rfind(['/', '\\']) {
+        Some(pos) => {
+            let parent = if pos == 0 { &trimmed[..1] } else { &trimmed[..pos] };
+            (parent, &trimmed[pos + 1..])
+        }
+        None => ("", trimmed),
+    }
 }
 
 pub struct ContentIndex {
@@ -152,7 +169,7 @@ impl ContentIndex {
 
         let workers = recommended_bg_threads().max(2).min(to_index.len());
         if to_index.len() >= 16 && workers > 1 {
-            struct Precomputed {
+            struct PrecomputedMeta {
                 path: String,
                 size: u64,
                 modified_ns: u128,
@@ -160,85 +177,123 @@ impl ContentIndex {
                 skipped: bool,
                 has_body: bool,
                 foldable_non_ascii: bool,
-                comp_body: Vec<u8>,
+                comp_start: usize,
+                comp_end: usize,
                 raw_len: u32,
-                name_grams: Vec<u64>,
-                body_grams: Vec<u64>,
+                name_start: usize,
+                name_end: usize,
+                body_start: usize,
+                body_end: usize,
+            }
+            #[derive(Default)]
+            struct WorkerBatch {
+                items: Vec<PrecomputedMeta>,
+                comp_arena: Vec<u8>,
+                name_grams_arena: Vec<u64>,
+                body_grams_arena: Vec<u64>,
             }
             let chunk_size = to_index.len().div_ceil(workers);
-            let mut results: Vec<Vec<Precomputed>> = (0..workers).map(|_| Vec::new()).collect();
+            let mut results: Vec<WorkerBatch> = (0..workers).map(|_| WorkerBatch::default()).collect();
             std::thread::scope(|scope| {
-                for (chunk, out_slot) in to_index.chunks(chunk_size).zip(results.iter_mut()) {
+                for (chunk, out_slot) in to_index.chunks_mut(chunk_size).zip(results.iter_mut()) {
                     scope.spawn(move || {
                         let _bg = BackgroundPriorityGuard::enter();
                         let mut pacer = BackgroundPacer::low_impact();
-                        let mut local = Vec::with_capacity(chunk.len());
-                        for (source, path_str, wants_body) in chunk {
+                        let mut items = Vec::with_capacity(chunk.len());
+                        let mut comp_arena = Vec::with_capacity(chunk.len() * 1024);
+                        let mut name_grams_arena = Vec::with_capacity(chunk.len() * 24);
+                        let mut body_grams_arena = Vec::with_capacity(chunk.len() * 128);
+                        let mut gram_tmp = Vec::with_capacity(2048);
+                        for (source, path_str, wants_body) in chunk.iter_mut() {
                             pacer.checkpoint();
-                            let mut name_grams = Vec::new();
-                            let norm_path = path_str.replace('\\', "/");
-                            extract_document_grams(&norm_path, &mut name_grams);
+                            let name_start = name_grams_arena.len();
+                            if path_str.contains('\\') {
+                                let norm_path = path_str.replace('\\', "/");
+                                extract_document_grams(&norm_path, &mut gram_tmp);
+                            } else {
+                                extract_document_grams(path_str, &mut gram_tmp);
+                            }
+                            name_grams_arena.extend_from_slice(&gram_tmp);
+                            let name_end = name_grams_arena.len();
+                            let owned_path = std::mem::take(path_str);
                             if *wants_body {
                                 match read_stable_text(&source.path, extractor) {
                                     Ok(text) => {
                                         let raw = text.as_bytes();
                                         let foldable = has_foldable_non_ascii(raw);
-                                        let mut comp_body = Vec::with_capacity(raw.len() / 2);
-                                        compress::compress_into(raw, &mut comp_body);
-                                        let mut body_grams = Vec::new();
-                                        extract_document_grams(&text, &mut body_grams);
-                                        local.push(Precomputed {
-                                            path: path_str.clone(),
+                                        let comp_start = comp_arena.len();
+                                        compress::compress_into(raw, &mut comp_arena);
+                                        let comp_end = comp_arena.len();
+                                        extract_document_grams(&text, &mut gram_tmp);
+                                        let body_start = body_grams_arena.len();
+                                        body_grams_arena.extend_from_slice(&gram_tmp);
+                                        let body_end = body_grams_arena.len();
+                                        items.push(PrecomputedMeta {
+                                            path: owned_path,
                                             size: source.size,
                                             modified_ns: source.modified_ns,
                                             directory: source.directory,
                                             skipped: false,
                                             has_body: true,
                                             foldable_non_ascii: foldable,
-                                            comp_body,
+                                            comp_start,
+                                            comp_end,
                                             raw_len: raw.len() as u32,
-                                            name_grams,
-                                            body_grams,
+                                            name_start,
+                                            name_end,
+                                            body_start,
+                                            body_end,
                                         });
                                     }
                                     Err(_) => {
-                                        local.push(Precomputed {
-                                            path: path_str.clone(),
+                                        items.push(PrecomputedMeta {
+                                            path: owned_path,
                                             size: source.size,
                                             modified_ns: source.modified_ns,
                                             directory: source.directory,
                                             skipped: true,
                                             has_body: false,
                                             foldable_non_ascii: false,
-                                            comp_body: Vec::new(),
+                                            comp_start: 0,
+                                            comp_end: 0,
                                             raw_len: 0,
-                                            name_grams,
-                                            body_grams: Vec::new(),
+                                            name_start,
+                                            name_end,
+                                            body_start: 0,
+                                            body_end: 0,
                                         });
                                     }
                                 }
                             } else {
-                                local.push(Precomputed {
-                                    path: path_str.clone(),
+                                items.push(PrecomputedMeta {
+                                    path: owned_path,
                                     size: source.size,
                                     modified_ns: source.modified_ns,
                                     directory: source.directory,
                                     skipped: false,
                                     has_body: false,
                                     foldable_non_ascii: false,
-                                    comp_body: Vec::new(),
+                                    comp_start: 0,
+                                    comp_end: 0,
                                     raw_len: 0,
-                                    name_grams,
-                                    body_grams: Vec::new(),
+                                    name_start,
+                                    name_end,
+                                    body_start: 0,
+                                    body_end: 0,
                                 });
                             }
                         }
-                        *out_slot = local;
+                        *out_slot = WorkerBatch {
+                            items,
+                            comp_arena,
+                            name_grams_arena,
+                            body_grams_arena,
+                        };
                     });
                 }
             });
-            for batch_res in results {
-                for item in batch_res {
+            for batch in results {
+                for item in batch.items {
                     if item.skipped {
                         progress.skipped += 1;
                     }
@@ -250,10 +305,10 @@ impl ContentIndex {
                         item.directory,
                         item.has_body,
                         item.foldable_non_ascii,
-                        &item.comp_body,
+                        &batch.comp_arena[item.comp_start..item.comp_end],
                         item.raw_len,
-                        &item.name_grams,
-                        &item.body_grams,
+                        &batch.name_grams_arena[item.name_start..item.name_end],
+                        &batch.body_grams_arena[item.body_start..item.body_end],
                     );
                 }
             }
@@ -327,10 +382,10 @@ impl ContentIndex {
         let grams = pattern.candidate_grams();
         let candidates = IndexState::intersect_postings(&self.state.body_postings, &grams);
 
-        let mut rows = Vec::new();
+        let limit = request.max_files.max(1);
+        let mut rows = Vec::with_capacity(limit.min(128));
         let mut examined = 0_usize;
         let mut more = false;
-        let limit = request.max_files.max(1);
         let mut body_buf = Vec::with_capacity(8192);
 
         let mut check_slot = |slot: usize| -> bool {
@@ -346,8 +401,14 @@ impl ContentIndex {
             if self.state.decompress_body(slot, &mut body_buf).is_err() {
                 return false;
             }
-            let Ok(body) = std::str::from_utf8(&body_buf) else {
-                return false;
+            let body = if crate::simd::is_all_ascii(&body_buf) {
+                // SAFETY: all bytes are < 0x80, hence valid UTF-8
+                unsafe { std::str::from_utf8_unchecked(&body_buf) }
+            } else {
+                let Ok(s) = std::str::from_utf8(&body_buf) else {
+                    return false;
+                };
+                s
             };
             let matches = pattern.find_matches(path, body, doc.foldable_non_ascii);
             if matches.is_empty() {
@@ -357,15 +418,12 @@ impl ContentIndex {
                 more = true;
                 return true;
             }
+            let (parent, name) = split_parent_name(&doc.path);
             rows.push(GuiResultRow {
                 file_id: doc.id,
-                name: path
-                    .file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned(),
-                relative_path: path.parent().unwrap_or(path).to_path_buf(),
-                absolute_path: path.to_path_buf(),
+                name: name.to_owned(),
+                relative_path: PathBuf::from(parent),
+                absolute_path: PathBuf::from(&doc.path),
                 size: doc.size,
                 modified_ns: doc.modified_ns,
                 kind: MetadataFileKind::File,
@@ -410,30 +468,28 @@ impl ContentIndex {
         if grams.is_empty()
             && let Some(exts) = compiled.required_extensions()
         {
-            let mut rows = Vec::new();
-            let mut more = false;
             let limit = request.max_files.max(1);
+            let mut rows = Vec::with_capacity(limit.min(128));
+            let mut more = false;
+            let pure_ext = compiled.is_pure_extensions();
             'outer: for ext in exts {
                 if let Some(list) = self.state.ext_postings.get(ext) {
                     for &slot in list {
                         let doc = &self.state.docs[slot as usize];
                         let path = Path::new(&doc.path);
-                        if !compiled.matches_path(path, &doc.path, doc.directory) {
+                        if !pure_ext && !compiled.matches_path(path, &doc.path, doc.directory) {
                             continue;
                         }
                         if rows.len() >= limit {
                             more = true;
                             break 'outer;
                         }
+                        let (parent, name) = split_parent_name(&doc.path);
                         rows.push(GuiResultRow {
                             file_id: doc.id,
-                            name: path
-                                .file_name()
-                                .unwrap_or(path.as_os_str())
-                                .to_string_lossy()
-                                .into_owned(),
-                            relative_path: path.parent().unwrap_or(path).to_path_buf(),
-                            absolute_path: path.to_path_buf(),
+                            name: name.to_owned(),
+                            relative_path: PathBuf::from(parent),
+                            absolute_path: PathBuf::from(&doc.path),
                             size: doc.size,
                             modified_ns: doc.modified_ns,
                             kind: MetadataFileKind::File,
@@ -451,9 +507,9 @@ impl ContentIndex {
         }
         let candidates = IndexState::intersect_postings(&self.state.name_postings, &grams);
 
-        let mut rows = Vec::new();
-        let mut more = false;
         let limit = request.max_files.max(1);
+        let mut rows = Vec::with_capacity(limit.min(128));
+        let mut more = false;
 
         let mut check_slot = |slot: usize| -> bool {
             let doc = &self.state.docs[slot];
@@ -465,15 +521,12 @@ impl ContentIndex {
                 more = true;
                 return true;
             }
+            let (parent, name) = split_parent_name(&doc.path);
             rows.push(GuiResultRow {
                 file_id: doc.id,
-                name: path
-                    .file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned(),
-                relative_path: path.parent().unwrap_or(path).to_path_buf(),
-                absolute_path: path.to_path_buf(),
+                name: name.to_owned(),
+                relative_path: PathBuf::from(parent),
+                absolute_path: PathBuf::from(&doc.path),
                 size: doc.size,
                 modified_ns: doc.modified_ns,
                 kind: if doc.directory {

@@ -552,6 +552,22 @@ impl GuiSearchSession {
     }
 }
 
+#[inline]
+fn push_u32_decimal(dst: &mut String, mut n: u32) {
+    let mut buf = [0_u8; 10];
+    let mut idx = 10;
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // SAFETY: buf[idx..] contains only ASCII digits '0'..='9'
+    dst.push_str(unsafe { std::str::from_utf8_unchecked(&buf[idx..]) });
+}
+
 pub(crate) fn format_gui_match(
     relative_path: &Path,
     line_number: u32,
@@ -559,11 +575,15 @@ pub(crate) fn format_gui_match(
     raw_line: &str,
 ) -> GuiMatch {
     let preview = context_preview(raw_line, byte_offset as usize, GUI_PREVIEW_CHARS);
-    let location = if is_extractable_document(relative_path) {
-        format!("Unit {line_number} · byte {byte_offset}")
+    let mut location = String::with_capacity(32);
+    if is_extractable_document(relative_path) {
+        location.push_str("Unit ");
     } else {
-        format!("Line {line_number} · byte {byte_offset}")
-    };
+        location.push_str("Line ");
+    }
+    push_u32_decimal(&mut location, line_number);
+    location.push_str(" · byte ");
+    push_u32_decimal(&mut location, byte_offset);
     GuiMatch {
         line_number,
         byte_offset,

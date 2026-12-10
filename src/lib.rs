@@ -334,21 +334,13 @@ fn append_line_units(
 ) {
     let mut start = 0_usize;
     let mut line_number = 1_u32;
-    for end_with_lf in bytes
-        .iter()
-        .enumerate()
-        .filter_map(|(index, byte)| (*byte == b'\n').then_some(index + 1))
-        .chain(std::iter::once(bytes.len()))
-    {
-        if start > bytes.len() || end_with_lf < start {
-            break;
-        }
-        let mut content_end = if end_with_lf > start && bytes.get(end_with_lf - 1) == Some(&b'\n') {
-            end_with_lf - 1
-        } else {
-            end_with_lf
+    loop {
+        let (end_with_lf, has_lf) = match crate::simd::memchr(&bytes[start..], b'\n') {
+            Some(rel) => (start + rel + 1, true),
+            None => (bytes.len(), false),
         };
-        if content_end > start && bytes.get(content_end - 1) == Some(&b'\r') {
+        let mut content_end = if has_lf { end_with_lf - 1 } else { end_with_lf };
+        if content_end > start && bytes[content_end - 1] == b'\r' {
             content_end -= 1;
         }
         let raw = bytes[start..content_end].to_vec();
@@ -580,9 +572,11 @@ fn build_higher_ngram_accelerator(
     let mut sketch = HigherDfSketch::new();
     let mut key_cache = Vec::<Option<Vec<u64>>>::with_capacity(corpus.blocks.len());
     let mut cached_keys = 0_usize;
+    let mut block_key_scratch =
+        HashSet::<u64, crate::content_index::storage::FxBuildHasher>::default();
 
     for block in &corpus.blocks {
-        let keys = collect_block_higher_keys(corpus, block);
+        let keys = collect_block_higher_keys(corpus, block, &mut block_key_scratch);
         for key in &keys {
             filter.insert(*key);
             sketch.add_block_key(*key);
@@ -612,13 +606,14 @@ fn build_higher_ngram_accelerator(
         .clamp(1, HIGHER_CANDIDATE_POOL_MAX);
 
     let mut heap = BinaryHeap::<(u8, u64, u64)>::new();
-    let mut selected_keys = HashSet::<u64>::with_capacity(pool_limit);
+    let mut selected_keys = HashSet::<u64, crate::content_index::storage::FxBuildHasher>::default();
+    selected_keys.reserve(pool_limit);
     for (block_index, block) in corpus.blocks.iter().enumerate() {
         let fallback;
         let keys = if let Some(cached) = key_cache[block_index].as_deref() {
             cached
         } else {
-            fallback = collect_block_higher_keys(corpus, block);
+            fallback = collect_block_higher_keys(corpus, block, &mut block_key_scratch);
             &fallback
         };
         for key in keys.iter().copied() {
@@ -645,7 +640,8 @@ fn build_higher_ngram_accelerator(
     let mut pool = heap.into_vec();
     pool.sort_unstable();
     let pool_keys = pool.iter().map(|item| item.2).collect::<Vec<_>>();
-    let mut pool_lookup = HashMap::with_capacity(pool_keys.len());
+    let mut pool_lookup = crate::content_index::storage::FxHashMap::<u64, usize>::default();
+    pool_lookup.reserve(pool_keys.len());
     for (index, key) in pool_keys.iter().copied().enumerate() {
         pool_lookup.insert(key, index);
     }
@@ -655,7 +651,7 @@ fn build_higher_ngram_accelerator(
         let keys = if let Some(cached) = key_cache[block_index].as_deref() {
             cached
         } else {
-            fallback = collect_block_higher_keys(corpus, block);
+            fallback = collect_block_higher_keys(corpus, block, &mut block_key_scratch);
             &fallback
         };
         for key in keys {
@@ -693,18 +689,36 @@ fn build_higher_ngram_accelerator(
     (filter, selected, lookup)
 }
 
-fn collect_block_higher_keys(corpus: &Corpus, block: &SearchBlock) -> Vec<u64> {
-    let mut keys = HashSet::<u64>::new();
+fn collect_block_higher_keys(
+    corpus: &Corpus,
+    block: &SearchBlock,
+    scratch: &mut HashSet<u64, crate::content_index::storage::FxBuildHasher>,
+) -> Vec<u64> {
+    scratch.clear();
     for unit_id in &block.unit_ids {
         let bytes = &corpus.units[*unit_id].folded;
-        for gram in bytes.windows(4) {
-            keys.insert(higher_key(4, k4(gram)));
+        if bytes.len() >= 4 {
+            let mut w4 = ((bytes[0] as u64) << 8)
+                | ((bytes[1] as u64) << 16)
+                | ((bytes[2] as u64) << 24);
+            for &b in &bytes[3..] {
+                w4 = (w4 >> 8) | ((b as u64) << 24);
+                scratch.insert((4_u64 << 56) | w4);
+            }
         }
-        for gram in bytes.windows(5) {
-            keys.insert(higher_key(5, k5(gram)));
+        if bytes.len() >= 5 {
+            let mut w5 = ((bytes[0] as u64) << 8)
+                | ((bytes[1] as u64) << 16)
+                | ((bytes[2] as u64) << 24)
+                | ((bytes[3] as u64) << 32);
+            for &b in &bytes[4..] {
+                w5 = (w5 >> 8) | ((b as u64) << 32);
+                scratch.insert((5_u64 << 56) | w5);
+            }
         }
     }
-    let mut keys = keys.into_iter().collect::<Vec<_>>();
+    let mut keys = Vec::with_capacity(scratch.len());
+    keys.extend(scratch.iter().copied());
     keys.sort_unstable();
     keys
 }
@@ -875,47 +889,57 @@ impl PrototypeIndex {
         let mut unigram = vec![0_u64; 256 * words_per_bitmap];
         let mut bigram = vec![0_u64; 65_536 * words_per_bitmap];
         let mut global_trigram_presence = vec![0_u64; GLOBAL_TRIGRAM_WORDS];
-        let mut trigram_df = vec![0_u8; TRIGRAM_UNIVERSE];
+        let mut trigram_df =
+            crate::content_index::storage::FxHashMap::<u32, u8>::default();
+        trigram_df.reserve(65_536);
         let mut block_trigrams = Vec::with_capacity(block_count);
+        let mut tri_scratch =
+            HashSet::<u32, crate::content_index::storage::FxBuildHasher>::default();
 
         for (block_id, block) in corpus.blocks.iter().enumerate() {
-            let mut trigrams = Vec::new();
+            tri_scratch.clear();
+            let word_idx = block_id / 64;
+            let bit_mask = 1_u64 << (block_id % 64);
             for unit_id in &block.unit_ids {
-                let unit = &corpus.units[*unit_id];
-                for byte in unit.folded.iter().copied() {
-                    set_row_bit(&mut unigram, words_per_bitmap, byte as usize, block_id);
+                let bytes = &corpus.units[*unit_id].folded;
+                for &byte in bytes {
+                    unigram[byte as usize * words_per_bitmap + word_idx] |= bit_mask;
                 }
-                for pair in unit.folded.windows(2) {
-                    set_row_bit(
-                        &mut bigram,
-                        words_per_bitmap,
-                        k2(pair[0], pair[1]) as usize,
-                        block_id,
-                    );
+                if bytes.len() >= 2 {
+                    let mut prev = bytes[0] as usize;
+                    for &b in &bytes[1..] {
+                        let cur = b as usize;
+                        let key2 = prev | (cur << 8);
+                        bigram[key2 * words_per_bitmap + word_idx] |= bit_mask;
+                        prev = cur;
+                    }
                 }
-                trigrams.extend(
-                    unit.folded
-                        .windows(3)
-                        .map(|gram| k3(gram[0], gram[1], gram[2])),
-                );
+                if bytes.len() >= 3 {
+                    let mut b0 = bytes[0] as u32;
+                    let mut b1 = bytes[1] as u32;
+                    for &b in &bytes[2..] {
+                        let b2 = b as u32;
+                        tri_scratch.insert(b0 | (b1 << 8) | (b2 << 16));
+                        b0 = b1;
+                        b1 = b2;
+                    }
+                }
             }
-            trigrams.sort_unstable();
-            trigrams.dedup();
-            for gram in &trigrams {
-                let index = *gram as usize;
-                trigram_df[index] = trigram_df[index]
-                    .saturating_add(1)
-                    .min(RARE_TRIGRAM_MAX_DF + 1);
+            let mut trigrams = Vec::with_capacity(tri_scratch.len());
+            for &gram in &tri_scratch {
+                trigrams.push(gram);
+                let index = gram as usize;
+                let entry = trigram_df.entry(gram).or_insert(0);
+                if *entry <= RARE_TRIGRAM_MAX_DF {
+                    *entry += 1;
+                }
                 global_trigram_presence[index / 64] |= 1_u64 << (index % 64);
             }
             block_trigrams.push(trigrams);
         }
 
         let adaptive_global_presence = AdaptiveGlobalPresence::from_dense(&global_trigram_presence);
-        let observed_trigram_count = global_trigram_presence
-            .iter()
-            .map(|word| word.count_ones() as usize)
-            .sum();
+        let observed_trigram_count = trigram_df.len();
 
         let sparse_budget = ((corpus.selected_source_bytes as u128
             * Q3_SPARSE_BUDGET_NUMERATOR as u128)
@@ -923,10 +947,13 @@ impl PrototypeIndex {
         let mut buckets = (0..=RARE_TRIGRAM_MAX_DF)
             .map(|_| Vec::<u32>::new())
             .collect::<Vec<_>>();
-        for (gram, df) in trigram_df.iter().copied().enumerate() {
+        for (&gram, &df) in &trigram_df {
             if (1..=RARE_TRIGRAM_MAX_DF).contains(&df) {
-                buckets[df as usize].push(gram as u32);
+                buckets[df as usize].push(gram);
             }
+        }
+        for bucket in buckets.iter_mut().skip(1) {
+            bucket.sort_unstable();
         }
 
         let block_id_varint_upper = varint_len(block_count.saturating_sub(1) as u32).max(1);

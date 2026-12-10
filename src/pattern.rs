@@ -29,6 +29,7 @@ type PatternResult<T> = Result<T, PatternError>;
 pub struct RegexPattern {
     nfa: Nfa,
     mandatory_literal: Option<Vec<u8>>,
+    mandatory_literals: Vec<Vec<u8>>,
     case_sensitive: bool,
 }
 
@@ -55,13 +56,20 @@ impl RegexPattern {
     }
 
     fn from_ast(ast: Ast, case_sensitive: bool) -> PatternResult<Self> {
-        let mandatory = mandatory_literal(&ast)
-            .filter(|value| !value.is_empty())
-            .map(|value| value.into_bytes());
+        let mut all_lits = Vec::new();
+        collect_mandatory_literals(&ast, &mut all_lits);
+        all_lits.retain(|v| !v.is_empty());
+        let mandatory = all_lits
+            .iter()
+            .max_by_key(|v| v.len())
+            .cloned()
+            .map(String::into_bytes);
+        let mandatory_literals: Vec<Vec<u8>> = all_lits.into_iter().map(String::into_bytes).collect();
         let nfa = Nfa::compile(&ast)?;
         Ok(Self {
             nfa,
             mandatory_literal: mandatory,
+            mandatory_literals,
             case_sensitive,
         })
     }
@@ -70,24 +78,52 @@ impl RegexPattern {
         self.mandatory_literal.as_deref()
     }
 
+    pub fn mandatory_literals(&self) -> &[Vec<u8>] {
+        &self.mandatory_literals
+    }
+
     pub fn case_sensitive(&self) -> bool {
         self.case_sensitive
     }
 
-    pub(crate) fn find_starts(&self, raw: &[u8]) -> Vec<u32> {
-        if let Some(lit) = self.mandatory_literal.as_deref()
-            && !lit.is_empty()
-            && crate::simd::is_all_ascii(raw)
-            && crate::simd::is_all_ascii(lit)
-        {
-            let found = if self.case_sensitive {
-                crate::simd::memmem_cs(raw, lit).is_some()
-            } else {
-                crate::simd::memmem_ascii_ci(raw, lit).is_some()
-            };
-            if !found {
-                return Vec::new();
+    pub(crate) fn is_match(&self, raw: &[u8]) -> bool {
+        if crate::simd::is_all_ascii(raw) {
+            for lit in &self.mandatory_literals {
+                if !lit.is_empty() && crate::simd::is_all_ascii(lit) {
+                    let found = if self.case_sensitive {
+                        crate::simd::memmem_cs(raw, lit).is_some()
+                    } else {
+                        crate::simd::memmem_ascii_ci(raw, lit).is_some()
+                    };
+                    if !found {
+                        return false;
+                    }
+                }
             }
+            if self.nfa.insts.len() <= 128 {
+                return self.nfa.is_match_ascii_128(raw, self.case_sensitive);
+            }
+        }
+        !self.find_starts(raw).is_empty()
+    }
+
+    pub(crate) fn find_starts(&self, raw: &[u8]) -> Vec<u32> {
+        if !self.mandatory_literals.is_empty() && crate::simd::is_all_ascii(raw) {
+            for lit in &self.mandatory_literals {
+                if !lit.is_empty() && crate::simd::is_all_ascii(lit) {
+                    let found = if self.case_sensitive {
+                        crate::simd::memmem_cs(raw, lit).is_some()
+                    } else {
+                        crate::simd::memmem_ascii_ci(raw, lit).is_some()
+                    };
+                    if !found {
+                        return Vec::new();
+                    }
+                }
+            }
+        }
+        if self.nfa.insts.len() <= 128 && crate::simd::is_all_ascii(raw) {
+            return self.nfa.find_starts_ascii_128(raw, self.case_sensitive);
         }
         let Some(normalized) = normalize_utf8(raw, self.case_sensitive) else {
             return Vec::new();
@@ -144,6 +180,10 @@ impl WildcardPattern {
 
     pub fn case_sensitive(&self) -> bool {
         self.inner.case_sensitive()
+    }
+
+    pub(crate) fn is_match(&self, raw: &[u8]) -> bool {
+        self.inner.is_match(raw)
     }
 
     pub(crate) fn find_starts(&self, raw: &[u8]) -> Vec<u32> {
@@ -495,12 +535,23 @@ impl Parser {
     }
 }
 
+#[inline]
+fn normalize_literal_fast(value: String, case_sensitive: bool) -> String {
+    if value.is_ascii() {
+        if case_sensitive {
+            value
+        } else {
+            value.to_ascii_lowercase()
+        }
+    } else {
+        String::from_utf8(normalize_str(&value, case_sensitive).into_bytes())
+            .expect("normalization emits UTF-8")
+    }
+}
+
 fn normalize_ast(ast: Ast, case_sensitive: bool) -> PatternResult<Ast> {
     match ast {
-        Ast::Literal(value) => Ok(Ast::Literal(
-            String::from_utf8(normalize_str(&value, case_sensitive).into_bytes())
-                .expect("normalization emits UTF-8"),
-        )),
+        Ast::Literal(value) => Ok(Ast::Literal(normalize_literal_fast(value, case_sensitive))),
         Ast::Class(class) => Ok(Ast::Class(normalize_class(class, case_sensitive)?)),
         Ast::Concat(nodes) => {
             let mut out = Vec::new();
@@ -511,20 +562,14 @@ fn normalize_ast(ast: Ast, case_sensitive: bool) -> PatternResult<Ast> {
                     literal.push_str(&value);
                 } else {
                     if !literal.is_empty() {
-                        let normalized = normalize_str(&literal, case_sensitive);
-                        out.push(Ast::Literal(
-                            String::from_utf8(normalized.into_bytes()).unwrap(),
-                        ));
-                        literal.clear();
+                        let lit = std::mem::take(&mut literal);
+                        out.push(Ast::Literal(normalize_literal_fast(lit, case_sensitive)));
                     }
                     out.push(node);
                 }
             }
             if !literal.is_empty() {
-                let normalized = normalize_str(&literal, case_sensitive);
-                out.push(Ast::Literal(
-                    String::from_utf8(normalized.into_bytes()).unwrap(),
-                ));
+                out.push(Ast::Literal(normalize_literal_fast(literal, case_sensitive)));
             }
             Ok(Ast::Concat(out))
         }
@@ -564,6 +609,24 @@ fn normalize_class_scalar(ch: char, case_sensitive: bool) -> PatternResult<char>
         ));
     }
     Ok(normalized.chars[0])
+}
+
+fn collect_mandatory_literals(ast: &Ast, out: &mut Vec<String>) {
+    match ast {
+        Ast::Literal(value) if !value.is_empty() => out.push(value.clone()),
+        Ast::Concat(nodes) => {
+            for node in nodes {
+                collect_mandatory_literals(node, out);
+            }
+        }
+        Ast::Alt(_nodes) => {
+            if let Some(common) = mandatory_literal(ast) {
+                out.push(common);
+            }
+        }
+        Ast::Repeat { child, min, .. } if *min > 0 => collect_mandatory_literals(child, out),
+        _ => {}
+    }
 }
 
 fn mandatory_literal(ast: &Ast) -> Option<String> {
@@ -622,6 +685,7 @@ struct Nfa {
     insts: Vec<Inst>,
     start: usize,
     reverse_epsilon: Vec<Vec<(usize, EpsilonKind)>>,
+    reverse_consume: Vec<Vec<(usize, Predicate)>>,
 }
 
 impl Nfa {
@@ -647,26 +711,148 @@ impl Nfa {
                 Inst::Match | Inst::Consume(_, _) => {}
             }
         }
+        let mut reverse_consume = vec![Vec::new(); insts.len()];
+        for (state, inst) in insts.iter().enumerate() {
+            if let Inst::Consume(pred, target) = inst {
+                reverse_consume[*target].push((state, pred.clone()));
+            }
+        }
         Ok(Self {
             insts,
             start,
             reverse_epsilon,
+            reverse_consume,
         })
+    }
+
+    fn is_match_ascii_128(&self, raw: &[u8], case_sensitive: bool) -> bool {
+        let len = raw.len();
+        let start_bit = 1_u128 << self.start;
+        let mut next: u128 = 0;
+        let mut queue = [0_u8; 128];
+        for pos in (0..=len).rev() {
+            // State 0 is always the sole Inst::Match state.
+            let mut current: u128 = 1;
+            let mut qlen = 1_usize;
+            queue[0] = 0;
+            if pos < len && next != 0 {
+                let b = raw[pos];
+                let ch = if case_sensitive { b } else { b.to_ascii_lowercase() } as char;
+                let mut m = next;
+                while m != 0 {
+                    let target = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    for (state, predicate) in &self.reverse_consume[target] {
+                        let bit = 1_u128 << *state;
+                        if (current & bit) == 0 && predicate.matches(ch) {
+                            current |= bit;
+                            queue[qlen] = *state as u8;
+                            qlen += 1;
+                        }
+                    }
+                }
+            }
+            while qlen > 0 {
+                qlen -= 1;
+                let target = queue[qlen] as usize;
+                for &(source, kind) in &self.reverse_epsilon[target] {
+                    let bit = 1_u128 << source;
+                    if (current & bit) != 0 {
+                        continue;
+                    }
+                    let enabled = match kind {
+                        EpsilonKind::Always => true,
+                        EpsilonKind::Start => pos == 0,
+                        EpsilonKind::End => pos == len,
+                    };
+                    if enabled {
+                        current |= bit;
+                        queue[qlen] = source as u8;
+                        qlen += 1;
+                    }
+                }
+            }
+            if (current & start_bit) != 0 {
+                return true;
+            }
+            next = current;
+        }
+        false
+    }
+
+    fn find_starts_ascii_128(&self, raw: &[u8], case_sensitive: bool) -> Vec<u32> {
+        let len = raw.len();
+        let start_bit = 1_u128 << self.start;
+        let mut next: u128 = 0;
+        let mut queue = [0_u8; 128];
+        let mut out = Vec::new();
+        for pos in (0..=len).rev() {
+            let mut current: u128 = 1;
+            let mut qlen = 1_usize;
+            queue[0] = 0;
+            if pos < len && next != 0 {
+                let b = raw[pos];
+                let ch = if case_sensitive { b } else { b.to_ascii_lowercase() } as char;
+                let mut m = next;
+                while m != 0 {
+                    let target = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    for (state, predicate) in &self.reverse_consume[target] {
+                        let bit = 1_u128 << *state;
+                        if (current & bit) == 0 && predicate.matches(ch) {
+                            current |= bit;
+                            queue[qlen] = *state as u8;
+                            qlen += 1;
+                        }
+                    }
+                }
+            }
+            while qlen > 0 {
+                qlen -= 1;
+                let target = queue[qlen] as usize;
+                for &(source, kind) in &self.reverse_epsilon[target] {
+                    let bit = 1_u128 << source;
+                    if (current & bit) != 0 {
+                        continue;
+                    }
+                    let enabled = match kind {
+                        EpsilonKind::Always => true,
+                        EpsilonKind::Start => pos == 0,
+                        EpsilonKind::End => pos == len,
+                    };
+                    if enabled {
+                        current |= bit;
+                        queue[qlen] = source as u8;
+                        qlen += 1;
+                    }
+                }
+            }
+            if (current & start_bit) != 0 {
+                out.push(pos as u32);
+            }
+            next = current;
+        }
+        out.reverse();
+        out
     }
 
     fn find_starts(&self, text: &NormalizedText) -> Vec<u32> {
         let scalars = text.scalar_view();
         let len = scalars.chars.len();
-        let mut next = vec![false; self.insts.len()];
+        let n_states = self.insts.len();
+        let mut next = vec![false; n_states];
+        let mut current = vec![false; n_states];
+        let mut queue = Vec::with_capacity(n_states);
         let mut starts = vec![false; len + 1];
         for pos in (0..=len).rev() {
-            let mut current = vec![false; self.insts.len()];
-            let mut queue = Vec::new();
+            current.fill(false);
+            queue.clear();
+            let ch_at = if pos < len { Some(scalars.chars[pos]) } else { None };
             for (state, inst) in self.insts.iter().enumerate() {
                 let truth = match inst {
                     Inst::Match => true,
                     Inst::Consume(predicate, target) => {
-                        pos < len && predicate.matches(scalars.chars[pos]) && next[*target]
+                        next[*target] && ch_at.is_some_and(|c| predicate.matches(c))
                     }
                     Inst::Split(_, _) | Inst::AssertStart(_) | Inst::AssertEnd(_) => false,
                 };
@@ -689,7 +875,7 @@ impl Nfa {
                 }
             }
             starts[pos] = current[self.start];
-            next = current;
+            std::mem::swap(&mut next, &mut current);
         }
         let mut out = Vec::new();
         for (pos, matched) in starts.into_iter().enumerate() {

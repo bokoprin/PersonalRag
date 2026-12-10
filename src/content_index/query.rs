@@ -29,6 +29,7 @@ enum CompiledTerm {
         needle: Vec<u8>,
         ascii_only: bool,
         cjk_exact_safe: bool,
+        pure_cjk_exact: bool,
         full_path: bool,
     },
 }
@@ -53,11 +54,35 @@ pub(crate) enum CompiledNameQuery {
     },
 }
 
-// A bytewise candidate rejection requires the original text to be safe under NFC and folding.
+/// Returns `true` if `bytes` contains any non-ASCII character that could decompose,
+/// combine under NFC, or case-fold (e.g. accented Latin, `ß`, Greek/Cyrillic, combining marks).
+/// Pure ASCII + CJK Unified Ideographs / Hiragana / Katakana / CJK punctuation returns `false`,
+/// enabling zero-allocation whole-buffer SIMD verification for both ASCII and CJK queries.
 pub(crate) fn has_foldable_non_ascii(bytes: &[u8]) -> bool {
-    !simd::is_all_ascii(bytes)
-        && !std::str::from_utf8(bytes)
-            .is_ok_and(|text| crate::unicode::is_byte_preserving_fast_path(text, false))
+    let Some(first_non_ascii) = simd::find_non_ascii(bytes) else {
+        return false;
+    };
+    let Ok(tail) = std::str::from_utf8(&bytes[first_non_ascii..]) else {
+        return true;
+    };
+    for c in tail.chars() {
+        let cp = c as u32;
+        if cp < 0x80 {
+            continue;
+        }
+        if !matches!(
+            cp,
+            0x3000..=0x303F // CJK punctuation
+                | 0x3041..=0x3096 // Hiragana (excluding combining voiced marks 0x3099..0x309A)
+                | 0x30A1..=0x30FC // Katakana including ・ and ー
+                | 0x3400..=0x4DBF // CJK Extension A
+                | 0x4E00..=0x9FFF // CJK Unified Ideographs
+                | 0xFF01..=0xFF60 // Fullwidth ASCII & punctuation
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns `true` if every character in `s` is immune to Unicode NFC decomposition
@@ -76,6 +101,20 @@ fn is_exact_utf8_safe(s: &str) -> bool {
                     | 0x30A1..=0x30FA // Katakana
                     | 0x4E00..=0x9FFF // CJK Unified Ideographs
                     | 0x3400..=0x4DBF // CJK Extension A
+            )
+        })
+}
+
+/// Returns `true` if every character in `s` is a CJK Unified Ideograph or CJK punctuation,
+/// which has zero NFC decomposition, zero canonical composition, and zero case folding.
+/// Safe to match directly on raw valid UTF-8 bytes regardless of surrounding characters.
+#[inline]
+fn is_pure_cjk_exact(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| {
+            matches!(
+                c as u32,
+                0x3000..=0x303F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF
             )
         })
 }
@@ -153,6 +192,18 @@ impl CompiledNameQuery {
     }
 
     /// If the query is a single conjunction containing an `ext:`/`*.` filter, returns those extensions.
+    pub(crate) fn is_pure_extensions(&self) -> bool {
+        if let Self::OrGroups { groups, .. } = self
+            && groups.len() == 1
+            && groups[0].len() == 1
+            && !groups[0][0].negate
+            && matches!(groups[0][0].term, CompiledTerm::Extensions(_))
+        {
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn required_extensions(&self) -> Option<&[String]> {
         if let Self::OrGroups { groups, .. } = self
             && groups.len() == 1
@@ -172,11 +223,19 @@ impl CompiledNameQuery {
     pub(crate) fn anchor_grams(&self, request: &GuiSearchRequest) -> Vec<u64> {
         match self {
             Self::MatchAll => Vec::new(),
-            Self::Regex { pattern, .. } => pattern
-                .mandatory_literal()
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .map(extract_query_grams)
-                .unwrap_or_default(),
+            Self::Regex { pattern, .. } => {
+                let mut grams = Vec::new();
+                for lit in pattern.mandatory_literals() {
+                    if let Ok(s) = std::str::from_utf8(lit) {
+                        for g in extract_query_grams(s) {
+                            if !grams.contains(&g) {
+                                grams.push(g);
+                            }
+                        }
+                    }
+                }
+                grams
+            }
             Self::OrGroups { .. } => {
                 let expr = request.file_query.trim();
                 if expr.contains(['|', '!', '*', '?', ':', '"', '\\', '/']) {
@@ -202,7 +261,7 @@ impl CompiledNameQuery {
                 } else {
                     file_name_str(path_str)
                 };
-                !pattern.find_starts(target.as_bytes()).is_empty()
+                pattern.is_match(target.as_bytes())
             }
             Self::OrGroups {
                 groups,
@@ -275,11 +334,13 @@ fn compile_basic_term(term: &str, request: &GuiSearchRequest) -> CompiledTerm {
     let full_path = term.contains(['/', '\\']) || request.file_scope == GuiFileScope::FullPath;
     let needle = normalize_str(term, request.case_sensitive).bytes().to_vec();
     let ascii_only = simd::is_all_ascii(&needle);
-    let cjk_exact_safe = std::str::from_utf8(&needle).is_ok_and(is_exact_utf8_safe);
+    let pure_cjk_exact = !ascii_only && std::str::from_utf8(&needle).is_ok_and(is_pure_cjk_exact);
+    let cjk_exact_safe = pure_cjk_exact || std::str::from_utf8(&needle).is_ok_and(is_exact_utf8_safe);
     CompiledTerm::Substring {
         needle,
         ascii_only,
         cjk_exact_safe,
+        pure_cjk_exact,
         full_path,
     }
 }
@@ -337,12 +398,13 @@ fn eval_term(
             } else {
                 file_name_str(path_str)
             };
-            !pattern.find_starts(target.as_bytes()).is_empty()
+            pattern.is_match(target.as_bytes())
         }
         CompiledTerm::Substring {
             needle,
             ascii_only,
             cjk_exact_safe,
+            pure_cjk_exact,
             full_path,
         } => {
             if needle.is_empty() {
@@ -354,6 +416,9 @@ fn eval_term(
                 file_name_str(path_str)
             };
             let hay = target.as_bytes();
+            if *pure_cjk_exact {
+                return simd::memmem_cs(hay, needle).is_some();
+            }
             if *cjk_exact_safe
                 && crate::unicode::is_byte_preserving_fast_path(target, case_sensitive)
             {
@@ -380,6 +445,7 @@ pub(crate) enum CompiledContentPattern {
         case_sensitive: bool,
         ascii_only: bool,
         exact_utf8_safe: bool,
+        pure_cjk_exact: bool,
     },
     Regex(RegexPattern),
     Wildcard(WildcardPattern),
@@ -393,12 +459,16 @@ impl CompiledContentPattern {
             GuiContentMode::Literal => {
                 let needle = normalize_str(query, case).bytes().to_vec();
                 let ascii_only = simd::is_all_ascii(&needle);
-                let exact_utf8_safe = std::str::from_utf8(&needle).is_ok_and(is_exact_utf8_safe);
+                let pure_cjk_exact =
+                    !ascii_only && std::str::from_utf8(&needle).is_ok_and(is_pure_cjk_exact);
+                let exact_utf8_safe =
+                    pure_cjk_exact || std::str::from_utf8(&needle).is_ok_and(is_exact_utf8_safe);
                 Self::Literal {
                     needle,
                     case_sensitive: case,
                     ascii_only,
                     exact_utf8_safe,
+                    pure_cjk_exact,
                 }
             }
             GuiContentMode::Regex => Self::Regex(RegexPattern::compile(query, case)?),
@@ -431,12 +501,13 @@ impl CompiledContentPattern {
                 case_sensitive,
                 ascii_only,
                 exact_utf8_safe,
+                pure_cjk_exact,
             } => {
                 if needle.is_empty() {
                     return Vec::new();
                 }
-                // Fast path 1: CJK / non-folding exact UTF-8 bytes -> whole-buffer SIMD memmem_cs!
-                if *exact_utf8_safe && !doc_foldable_non_ascii {
+                // Fast path 1: Pure CJK (zero NFC/folding interactions) or non-folding doc -> whole-buffer SIMD memmem_cs!
+                if *pure_cjk_exact || (*exact_utf8_safe && !doc_foldable_non_ascii) {
                     return find_whole_buffer_simd_matches(path, body, needle, true);
                 }
                 // Use the raw bytes only when the source does not need Unicode normalization.
@@ -552,7 +623,7 @@ fn find_whole_buffer_simd_matches(
     case_sensitive: bool,
 ) -> Vec<GuiMatch> {
     let bytes = body.as_bytes();
-    let mut matches = Vec::new();
+    let mut matches = Vec::with_capacity(3);
     let mut search_pos = 0_usize;
     let mut counted_pos = 0_usize;
     let mut line_num = 1_u32;
@@ -675,6 +746,52 @@ pub(crate) fn extract_query_grams(anchor: &str) -> Vec<u64> {
 /// hash set for 3-grams/non-ASCII grams, eliminating O(N log N) sorting per file.
 pub(crate) fn extract_document_grams(text: &str, out: &mut Vec<u64>) {
     out.clear();
+    // Short-string fast path (filenames, paths, tiny snippets): avoids zeroing 34 KiB of stack bitsets/hash tables!
+    if text.len() <= 256 {
+        for line in text.lines() {
+            let line_bytes = line.as_bytes();
+            if simd::is_all_ascii(line_bytes) {
+                let mut c1 = 0_u64;
+                let mut c2 = 0_u64;
+                for (count, &raw_b) in line_bytes.iter().enumerate() {
+                    let c = u64::from(raw_b.to_ascii_lowercase());
+                    out.push((1_u64 << 21) | c);
+                    if count >= 1 {
+                        out.push((1_u64 << 42) | (c1 << 21) | c);
+                    }
+                    if count >= 2 {
+                        out.push((1_u64 << 63) | (c2 << 42) | (c1 << 21) | c);
+                    }
+                    c2 = c1;
+                    c1 = c;
+                }
+            } else {
+                let normalized = normalize_str(line, false);
+                let mut prev = 0_u64;
+                let mut prev2 = 0_u64;
+                for ch in std::str::from_utf8(normalized.bytes())
+                    .unwrap_or_default()
+                    .chars()
+                {
+                    let c = u64::from(ch);
+                    let single = (1_u64 << 21) | c;
+                    out.push(single);
+                    if prev != 0 {
+                        out.push((prev << 21) | c);
+                    }
+                    if prev2 != 0 {
+                        let pair = (prev2 << 21) | (prev & ((1_u64 << 21) - 1));
+                        out.push((pair << 21) | c);
+                    }
+                    prev2 = prev;
+                    prev = single;
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        return;
+    }
     let mut ascii1 = [0_u64; 2]; // 128 bits
     let mut ascii2 = [0_u64; 256]; // 16384 bits = 2 KiB
     let mut has_ascii1 = false;

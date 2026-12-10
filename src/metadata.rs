@@ -1,6 +1,6 @@
 use super::{
-    AdaptiveGlobalPresence, GLOBAL_TRIGRAM_WORDS, TRIGRAM_UNIVERSE, higher_key,
-    is_byte_preserving_fast_path, k3, k4, k5, normalize_str, stable_mix64,
+    AdaptiveGlobalPresence, GLOBAL_TRIGRAM_WORDS,
+    is_byte_preserving_fast_path, normalize_str, stable_mix64,
 };
 use crate::persistent::crc64_ecma;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -143,7 +143,7 @@ struct MetadataCompressedAnchors {
 }
 
 impl MetadataCompressedAnchors {
-    fn from_postings(postings: HashMap<u64, Vec<u32>>, budget: usize) -> Self {
+    fn from_postings<S: std::hash::BuildHasher>(postings: HashMap<u64, Vec<u32>, S>, budget: usize) -> Self {
         let mut candidates = postings
             .into_iter()
             .filter(|(_, values)| !values.is_empty() && values.len() <= METADATA_RARE_MAX_DF)
@@ -177,17 +177,21 @@ impl MetadataCompressedAnchors {
         }
     }
 
-    fn get(&self, key: u64) -> Result<Option<Vec<u32>>, MetadataError> {
-        let Ok(index) = self.records.binary_search_by_key(&key, |record| record.key) else {
-            return Ok(None);
-        };
-        let record = self.records[index];
+    #[inline]
+    fn lookup_record(&self, key: u64) -> Option<MetadataAnchorRecord> {
+        self.records
+            .binary_search_by_key(&key, |record| record.key)
+            .ok()
+            .map(|index| self.records[index])
+    }
+
+    fn decode_record(&self, record: MetadataAnchorRecord) -> Result<Vec<u32>, MetadataError> {
         let (postings, _) = decode_delta_varints(
             &self.posting_blob,
             record.offset as usize,
             record.df as usize,
         )?;
-        Ok(Some(postings))
+        Ok(postings)
     }
 
     fn persistent_bytes(&self) -> usize {
@@ -279,17 +283,6 @@ impl MetadataBloom {
     }
 }
 
-fn build_q2_presence<'a>(texts: impl Iterator<Item = &'a [u8]>) -> Box<[u64; 1024]> {
-    let mut bits = Box::new([0_u64; 1024]);
-    for bytes in texts {
-        for w in bytes.windows(2) {
-            let idx = ((w[0] as usize) << 8) | (w[1] as usize);
-            bits[idx >> 6] |= 1_u64 << (idx & 63);
-        }
-    }
-    bits
-}
-
 #[inline]
 fn q2_contains(bits: &[u64; 1024], b0: u8, b1: u8) -> bool {
     let idx = ((b0 as usize) << 8) | (b1 as usize);
@@ -354,38 +347,23 @@ impl From<io::Error> for MetadataError {
 
 impl MetadataIndex {
     pub fn build(records: Vec<MetadataRecord>) -> Result<Self, MetadataError> {
-        let mut seen = HashSet::with_capacity(records.len());
-        for record in &records {
-            if !seen.insert(record.file_id) {
-                return Err(MetadataError::DuplicateFileId(record.file_id));
+        let strictly_increasing = records
+            .windows(2)
+            .all(|w| w[0].file_id < w[1].file_id);
+        if !strictly_increasing {
+            let mut seen: HashSet<u64, crate::content_index::storage::FxBuildHasher> =
+                HashSet::with_capacity_and_hasher(records.len(), Default::default());
+            for record in &records {
+                if !seen.insert(record.file_id) {
+                    return Err(MetadataError::DuplicateFileId(record.file_id));
+                }
             }
         }
-        let filename_storage = records
-            .iter()
-            .map(|record| metadata_folded_text(record, false))
-            .collect::<Vec<_>>();
-        let filename_strings = filename_storage
-            .iter()
-            .map(|value| value.as_deref())
-            .collect::<Vec<_>>();
-        let filename_index = MetadataFieldIndex::build(&filename_strings);
-        drop(filename_strings);
-        drop(filename_storage);
-
-        let path_storage = records
-            .iter()
-            .map(|record| metadata_folded_text(record, true))
-            .collect::<Vec<_>>();
-        let path_strings = path_storage
-            .iter()
-            .map(|value| value.as_deref())
-            .collect::<Vec<_>>();
-        let path_index = MetadataFieldIndex::build(&path_strings);
-        drop(path_strings);
-        drop(path_storage);
+        let filename_index = build_field_index_arena(&records, false);
+        let path_index = build_field_index_arena(&records, true);
         let path_bytes = records
             .iter()
-            .map(|record| encode_exact_path(&record.path).1.len())
+            .map(|record| exact_path_encoded_len(&record.path))
             .sum::<usize>();
         let persistent_bytes = HEADER_BYTES
             + records.len() * RECORD_BYTES
@@ -745,12 +723,27 @@ impl MetadataIndex {
 struct PreparedQuery {
     exact: Vec<u8>,
     folded: Vec<u8>,
+    pure_cjk_exact: bool,
 }
 
 fn normalize_metadata_query(query: &str, case_sensitive: bool) -> PreparedQuery {
+    let folded = normalize_str(query, false).into_bytes();
+    let exact = if case_sensitive {
+        normalize_str(query, true).into_bytes()
+    } else {
+        folded.clone()
+    };
+    let pure_cjk_exact = !exact.is_empty()
+        && !crate::simd::is_all_ascii(&exact)
+        && std::str::from_utf8(&exact).is_ok_and(|qs| {
+            qs.chars().all(|c| {
+                matches!(c as u32, 0x3000..=0x303F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF)
+            })
+        });
     PreparedQuery {
-        exact: normalize_str(query, case_sensitive).into_bytes(),
-        folded: normalize_str(query, false).into_bytes(),
+        exact,
+        folded,
+        pure_cjk_exact,
     }
 }
 
@@ -759,14 +752,69 @@ fn normalize_metadata_path_query(query: &str, case_sensitive: bool) -> PreparedQ
     normalize_metadata_query(&canonical, case_sensitive)
 }
 
+fn build_field_index_arena(records: &[MetadataRecord], full_path: bool) -> MetadataFieldIndex {
+    let avg_len = if full_path { 48 } else { 20 };
+    let mut arena = Vec::<u8>::with_capacity(records.len().saturating_mul(avg_len));
+    let mut spans = Vec::<Option<(usize, usize)>>::with_capacity(records.len());
+    for record in records {
+        let text = if full_path {
+            record.path.to_str()
+        } else {
+            record.path.file_name().and_then(|n| n.to_str())
+        };
+        let Some(text) = text else {
+            spans.push(None);
+            continue;
+        };
+        let start = arena.len();
+        let bytes = text.as_bytes();
+        if crate::simd::is_all_ascii(bytes) {
+            if full_path {
+                arena.reserve(bytes.len());
+                for &b in bytes {
+                    arena.push(if b == b'\\' { b'/' } else { b.to_ascii_lowercase() });
+                }
+            } else {
+                arena.extend(bytes.iter().map(|b| b.to_ascii_lowercase()));
+            }
+        } else if full_path && text.contains('\\') {
+            let canonical = text.replace('\\', "/");
+            let norm = normalize_str(&canonical, false);
+            arena.extend_from_slice(norm.bytes());
+        } else {
+            let norm = normalize_str(text, false);
+            arena.extend_from_slice(norm.bytes());
+        }
+        spans.push(Some((start, arena.len())));
+    }
+    let slices: Vec<Option<&[u8]>> = spans
+        .iter()
+        .map(|sp| sp.map(|(s, e)| &arena[s..e]))
+        .collect();
+    MetadataFieldIndex::build(&slices)
+}
+
+#[allow(dead_code)]
 fn metadata_folded_text(record: &MetadataRecord, full_path: bool) -> Option<Vec<u8>> {
     let text = if full_path {
         record.path.to_str()?
     } else {
         record.path.file_name()?.to_str()?
     };
-    if full_path {
-        let canonical = canonicalize_separators(text);
+    let bytes = text.as_bytes();
+    if crate::simd::is_all_ascii(bytes) {
+        let mut out = Vec::with_capacity(bytes.len());
+        if full_path {
+            for &b in bytes {
+                out.push(if b == b'\\' { b'/' } else { b.to_ascii_lowercase() });
+            }
+        } else {
+            crate::simd::fold_ascii_lower_into(bytes, &mut out);
+        }
+        return Some(out);
+    }
+    if full_path && text.contains('\\') {
+        let canonical = text.replace('\\', "/");
         Some(normalize_str(&canonical, false).into_bytes())
     } else {
         Some(normalize_str(text, false).into_bytes())
@@ -779,6 +827,9 @@ fn metadata_text_matches(
     case_sensitive: bool,
     path_mode: bool,
 ) -> bool {
+    if query.pure_cjk_exact && !path_mode {
+        return crate::simd::memmem_cs(text.as_bytes(), &query.exact).is_some();
+    }
     if is_byte_preserving_fast_path(text, case_sensitive) {
         return contains_metadata_fast(text.as_bytes(), &query.exact, case_sensitive, path_mode);
     }
@@ -844,18 +895,36 @@ impl MetadataFieldIndex {
     fn build(strings: &[Option<&[u8]>]) -> Self {
         let entry_count = strings.len();
         let mut dense = vec![0_u64; GLOBAL_TRIGRAM_WORDS];
-        let mut q3_df = vec![0_u16; TRIGRAM_UNIVERSE];
+        let mut q3_df: crate::content_index::storage::FxHashMap<u32, u16> =
+            HashMap::with_capacity_and_hasher(entry_count.min(131_072), Default::default());
         let mut q45_bloom = MetadataBloom::new(entry_count);
         let mut q45_sketch = MetadataQ45Sketch::new();
+        let mut q3_buf = Vec::<u32>::with_capacity(64);
+        let mut q45_buf = Vec::<u64>::with_capacity(128);
 
+        let mut q2_presence = Box::new([0_u64; 1024]);
         for bytes in strings.iter().flatten() {
-            let q3 = unique_q3(bytes);
-            for gram in q3 {
-                dense[gram as usize / 64] |= 1_u64 << (gram % 64);
-                let df = &mut q3_df[gram as usize];
-                *df = df.saturating_add(1).min((METADATA_RARE_MAX_DF + 1) as u16);
+            if bytes.len() >= 2 {
+                let mut prev = bytes[0] as usize;
+                for &b in &bytes[1..] {
+                    let cur = b as usize;
+                    let idx = (prev << 8) | cur;
+                    q2_presence[idx >> 6] |= 1_u64 << (idx & 63);
+                    prev = cur;
+                }
             }
-            for key in unique_q45(bytes) {
+            unique_q3_into(bytes, &mut q3_buf);
+            for &gram in &q3_buf {
+                let df = q3_df.entry(gram).or_insert_with(|| {
+                    dense[gram as usize / 64] |= 1_u64 << (gram % 64);
+                    0
+                });
+                if *df <= METADATA_RARE_MAX_DF as u16 {
+                    *df += 1;
+                }
+            }
+            unique_q45_into(bytes, &mut q45_buf);
+            for &key in &q45_buf {
                 q45_bloom.insert(key);
                 q45_sketch.add(key);
             }
@@ -866,11 +935,10 @@ impl MetadataFieldIndex {
         let q3_budget = entry_count.saturating_mul(Q3_BUDGET_BYTES_PER_ENTRY);
         let q3_pool_limit = q3_budget.saturating_div(8).clamp(1, Q45_POOL_MAX);
         let mut q3_heap = BinaryHeap::<(u16, u64, u32)>::new();
-        for (gram, df) in q3_df.iter().copied().enumerate() {
+        for (key, df) in q3_df {
             if df == 0 || df as usize > METADATA_RARE_MAX_DF {
                 continue;
             }
-            let key = gram as u32;
             let score = (df, stable_mix64(key as u64), key);
             if q3_heap.len() < q3_pool_limit {
                 q3_heap.push(score);
@@ -879,71 +947,116 @@ impl MetadataFieldIndex {
                 q3_heap.push(score);
             }
         }
-        drop(q3_df);
-        let q3_keys = q3_heap
-            .into_vec()
-            .into_iter()
-            .map(|(_, _, key)| key as u64)
-            .collect::<HashSet<_>>();
+        let mut q3_postings: crate::content_index::storage::FxHashMap<u64, Vec<u32>> =
+            HashMap::with_capacity_and_hasher(q3_heap.len(), Default::default());
+        for (_, _, key) in q3_heap.into_vec() {
+            q3_postings.insert(key as u64, Vec::new());
+        }
 
         let q45_budget = entry_count.saturating_mul(Q45_BUDGET_BYTES_PER_ENTRY);
         let q45_pool_limit = q45_budget.saturating_div(8).clamp(1, Q45_POOL_MAX);
         let mut q45_heap = BinaryHeap::<(u16, u64, u64)>::new();
-        let mut q45_seen = HashSet::<u64>::new();
+        let mut q45_seen: HashSet<u64, crate::content_index::storage::FxBuildHasher> =
+            HashSet::with_capacity_and_hasher(q45_pool_limit, Default::default());
+        let mut consider_q45 = |key: u64| {
+            let estimate = q45_sketch.estimate(key);
+            if estimate == 0 || estimate as usize > METADATA_RARE_MAX_DF {
+                return;
+            }
+            let score = (estimate, stable_mix64(key), key);
+            if q45_heap.len() >= q45_pool_limit
+                && !q45_heap.peek().is_some_and(|worst| score < *worst)
+            {
+                return;
+            }
+            if !q45_seen.insert(key) {
+                return;
+            }
+            if q45_heap.len() >= q45_pool_limit
+                && let Some(removed) = q45_heap.pop()
+            {
+                q45_seen.remove(&removed.2);
+            }
+            q45_heap.push(score);
+        };
         for bytes in strings.iter().flatten() {
-            for key in unique_q45(bytes) {
-                if q45_seen.contains(&key) {
-                    continue;
+            if bytes.len() >= 4 {
+                let mut w4 = ((bytes[0] as u64) << 8)
+                    | ((bytes[1] as u64) << 16)
+                    | ((bytes[2] as u64) << 24);
+                for &b in &bytes[3..] {
+                    w4 = (w4 >> 8) | ((b as u64) << 24);
+                    consider_q45((4_u64 << 56) | w4);
                 }
-                let estimate = q45_sketch.estimate(key);
-                if estimate == 0 || estimate as usize > METADATA_RARE_MAX_DF {
-                    continue;
-                }
-                let score = (estimate, stable_mix64(key), key);
-                if q45_heap.len() < q45_pool_limit {
-                    q45_heap.push(score);
-                    q45_seen.insert(key);
-                } else if q45_heap.peek().is_some_and(|worst| score < *worst) {
-                    if let Some(removed) = q45_heap.pop() {
-                        q45_seen.remove(&removed.2);
-                    }
-                    q45_heap.push(score);
-                    q45_seen.insert(key);
+            }
+            if bytes.len() >= 5 {
+                let mut w5 = ((bytes[0] as u64) << 8)
+                    | ((bytes[1] as u64) << 16)
+                    | ((bytes[2] as u64) << 24)
+                    | ((bytes[3] as u64) << 32);
+                for &b in &bytes[4..] {
+                    w5 = (w5 >> 8) | ((b as u64) << 32);
+                    consider_q45((5_u64 << 56) | w5);
                 }
             }
         }
-        let q45_keys = q45_heap
-            .into_vec()
-            .into_iter()
-            .map(|(_, _, key)| key)
-            .collect::<HashSet<_>>();
-
-        let mut q3_postings = q3_keys
-            .iter()
-            .copied()
-            .map(|key| (key, Vec::<u32>::new()))
-            .collect::<HashMap<_, _>>();
-        let mut q45_postings = q45_keys
-            .iter()
-            .copied()
-            .map(|key| (key, Vec::<u32>::new()))
-            .collect::<HashMap<_, _>>();
+        let mut q45_postings: crate::content_index::storage::FxHashMap<u64, Vec<u32>> =
+            HashMap::with_capacity_and_hasher(q45_heap.len(), Default::default());
+        for (_, _, key) in q45_heap.into_vec() {
+            q45_postings.insert(key, Vec::new());
+        }
         for (record_index, bytes) in strings.iter().enumerate() {
             let Some(bytes) = bytes else { continue };
-            for gram in unique_q3(bytes) {
-                if let Some(postings) = q3_postings.get_mut(&(gram as u64)) {
-                    postings.push(record_index as u32);
+            let rec_u32 = record_index as u32;
+            if bytes.len() >= 3 && !q3_postings.is_empty() {
+                let mut b0 = bytes[0] as u64;
+                let mut b1 = bytes[1] as u64;
+                for &b in &bytes[2..] {
+                    let b2 = b as u64;
+                    let gram = b0 | (b1 << 8) | (b2 << 16);
+                    if let Some(postings) = q3_postings.get_mut(&gram)
+                        && postings.last() != Some(&rec_u32)
+                    {
+                        postings.push(rec_u32);
+                    }
+                    b0 = b1;
+                    b1 = b2;
                 }
             }
-            for key in unique_q45(bytes) {
-                if let Some(postings) = q45_postings.get_mut(&key) {
-                    postings.push(record_index as u32);
+            if !q45_postings.is_empty() {
+                if bytes.len() >= 4 {
+                    let mut w4 = ((bytes[0] as u64) << 8)
+                        | ((bytes[1] as u64) << 16)
+                        | ((bytes[2] as u64) << 24);
+                    for &b in &bytes[3..] {
+                        w4 = (w4 >> 8) | ((b as u64) << 24);
+                        let key = (4_u64 << 56) | w4;
+                        if let Some(postings) = q45_postings.get_mut(&key)
+                            && postings.last() != Some(&rec_u32)
+                        {
+                            postings.push(rec_u32);
+                        }
+                    }
+                }
+                if bytes.len() >= 5 {
+                    let mut w5 = ((bytes[0] as u64) << 8)
+                        | ((bytes[1] as u64) << 16)
+                        | ((bytes[2] as u64) << 24)
+                        | ((bytes[3] as u64) << 32);
+                    for &b in &bytes[4..] {
+                        w5 = (w5 >> 8) | ((b as u64) << 32);
+                        let key = (5_u64 << 56) | w5;
+                        if let Some(postings) = q45_postings.get_mut(&key)
+                            && postings.last() != Some(&rec_u32)
+                        {
+                            postings.push(rec_u32);
+                        }
+                    }
                 }
             }
         }
         let q3_anchors = MetadataCompressedAnchors::from_postings(q3_postings, q3_budget);
         let q45_anchors = MetadataCompressedAnchors::from_postings(q45_postings, q45_budget);
-        let q2_presence = build_q2_presence(strings.iter().flatten().copied());
         Self {
             q2_presence,
             q3_presence,
@@ -963,34 +1076,69 @@ impl MetadataFieldIndex {
         if query.len() < 3 {
             return CandidateChoice::All;
         }
-        let mut best: Option<(Vec<u32>, u8)> = None;
-        let mut q3 = query
-            .windows(3)
-            .map(|gram| k3(gram[0], gram[1], gram[2]))
-            .collect::<Vec<_>>();
-        q3.sort_unstable();
-        q3.dedup();
-        for gram in q3 {
+        let mut best: Option<(bool, MetadataAnchorRecord, u8)> = None;
+        let mut b0 = query[0] as u32;
+        let mut b1 = query[1] as u32;
+        for &b in &query[2..] {
+            let b2 = b as u32;
+            let gram = b0 | (b1 << 8) | (b2 << 16);
+            b0 = b1;
+            b1 = b2;
             if !self.q3_presence.contains(gram) {
                 return CandidateChoice::Absent;
             }
-            if let Ok(Some(postings)) = self.q3_anchors.get(gram as u64) {
-                select_smaller_owned(&mut best, postings, 3);
+            if let Some(rec) = self.q3_anchors.lookup_record(gram as u64) {
+                if best.as_ref().is_none_or(|(_, cur, _)| rec.df < cur.df) {
+                    best = Some((false, rec, 3));
+                }
             }
         }
         if query.len() >= 4 {
-            for key in unique_q45(query) {
+            let mut w4 = ((query[0] as u64) << 8)
+                | ((query[1] as u64) << 16)
+                | ((query[2] as u64) << 24);
+            for &b in &query[3..] {
+                w4 = (w4 >> 8) | ((b as u64) << 24);
+                let key = (4_u64 << 56) | w4;
                 if !self.q45_bloom.might_contain(key) {
                     return CandidateChoice::Absent;
                 }
-                if let Ok(Some(postings)) = self.q45_anchors.get(key) {
-                    select_smaller_owned(&mut best, postings, (key >> 56) as u8);
+                if let Some(rec) = self.q45_anchors.lookup_record(key) {
+                    if best.as_ref().is_none_or(|(_, cur, _)| rec.df < cur.df) {
+                        best = Some((true, rec, 4));
+                    }
                 }
             }
         }
-        best.map_or(CandidateChoice::All, |(postings, width)| {
-            CandidateChoice::Posting(postings, width)
-        })
+        if query.len() >= 5 {
+            let mut w5 = ((query[0] as u64) << 8)
+                | ((query[1] as u64) << 16)
+                | ((query[2] as u64) << 24)
+                | ((query[3] as u64) << 32);
+            for &b in &query[4..] {
+                w5 = (w5 >> 8) | ((b as u64) << 32);
+                let key = (5_u64 << 56) | w5;
+                if !self.q45_bloom.might_contain(key) {
+                    return CandidateChoice::Absent;
+                }
+                if let Some(rec) = self.q45_anchors.lookup_record(key) {
+                    if best.as_ref().is_none_or(|(_, cur, _)| rec.df < cur.df) {
+                        best = Some((true, rec, 5));
+                    }
+                }
+            }
+        }
+        if let Some((is_q45, rec, width)) = best {
+            let decoded = if is_q45 {
+                self.q45_anchors.decode_record(rec)
+            } else {
+                self.q3_anchors.decode_record(rec)
+            };
+            if let Ok(postings) = decoded {
+                return CandidateChoice::Posting(postings, width);
+            }
+        }
+        CandidateChoice::All
     }
 
     fn persistent_bytes(&self) -> usize {
@@ -1058,6 +1206,7 @@ impl MetadataQ45Sketch {
         }
     }
 
+    #[inline]
     fn add(&mut self, key: u64) {
         for row in 0..Q45_SKETCH_ROWS {
             let column = metadata_sketch_column(key, row);
@@ -1068,6 +1217,7 @@ impl MetadataQ45Sketch {
         }
     }
 
+    #[inline]
     fn estimate(&self, key: u64) -> u16 {
         (0..Q45_SKETCH_ROWS)
             .map(|row| self.counters[row * Q45_SKETCH_COLUMNS + metadata_sketch_column(key, row)])
@@ -1076,24 +1226,51 @@ impl MetadataQ45Sketch {
     }
 }
 
-fn unique_q3(bytes: &[u8]) -> Vec<u32> {
-    let mut values = bytes
-        .windows(3)
-        .map(|gram| k3(gram[0], gram[1], gram[2]))
-        .collect::<Vec<_>>();
-    values.sort_unstable();
-    values.dedup();
-    values
+#[inline]
+fn unique_q3_into(bytes: &[u8], values: &mut Vec<u32>) {
+    values.clear();
+    if bytes.len() >= 3 {
+        let mut b0 = bytes[0] as u32;
+        let mut b1 = bytes[1] as u32;
+        for &b in &bytes[2..] {
+            let b2 = b as u32;
+            values.push(b0 | (b1 << 8) | (b2 << 16));
+            b0 = b1;
+            b1 = b2;
+        }
+        values.sort_unstable();
+        values.dedup();
+    }
 }
 
-fn unique_q45(bytes: &[u8]) -> Vec<u64> {
-    let mut values = Vec::with_capacity(bytes.len().saturating_mul(2));
-    values.extend(bytes.windows(4).map(|gram| higher_key(4, k4(gram))));
-    values.extend(bytes.windows(5).map(|gram| higher_key(5, k5(gram))));
-    values.sort_unstable();
-    values.dedup();
-    values
+#[inline]
+fn unique_q45_into(bytes: &[u8], values: &mut Vec<u64>) {
+    values.clear();
+    if bytes.len() >= 4 {
+        let mut w4 = ((bytes[0] as u64) << 8)
+            | ((bytes[1] as u64) << 16)
+            | ((bytes[2] as u64) << 24);
+        for &b in &bytes[3..] {
+            w4 = (w4 >> 8) | ((b as u64) << 24);
+            values.push((4_u64 << 56) | w4);
+        }
+        let n4 = values.len();
+        values[..n4].sort_unstable();
+        if bytes.len() >= 5 {
+            let mut w5 = ((bytes[0] as u64) << 8)
+                | ((bytes[1] as u64) << 16)
+                | ((bytes[2] as u64) << 24)
+                | ((bytes[3] as u64) << 32);
+            for &b in &bytes[4..] {
+                w5 = (w5 >> 8) | ((b as u64) << 32);
+                values.push((5_u64 << 56) | w5);
+            }
+            values[n4..].sort_unstable();
+        }
+        values.dedup();
+    }
 }
+
 
 fn select_smaller_owned(best: &mut Option<(Vec<u32>, u8)>, postings: Vec<u32>, width: u8) {
     if best
@@ -1317,6 +1494,24 @@ impl<'a> MetadataCursor<'a> {
 
     fn remaining(&self) -> &'a [u8] {
         &self.bytes[self.position..]
+    }
+}
+
+#[inline]
+fn exact_path_encoded_len(path: &Path) -> usize {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().len()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().count() * 2
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        encode_exact_path(path).1.len()
     }
 }
 

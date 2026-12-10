@@ -7,6 +7,7 @@
 //!   and content grams (`body_grams`)
 //! - Atomic snapshot publish (`tmp` + `rename`) for lock-free concurrent readers
 
+use super::codec::*;
 use crate::content_index::compress::{compress_into, decompress_into};
 use crate::content_index::query::{extract_document_grams, has_foldable_non_ascii};
 use std::collections::HashMap;
@@ -17,7 +18,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 pub(crate) const SNAPSHOT_MAGIC: &[u8; 8] = b"PRV4CNT1";
-pub(crate) const SNAPSHOT_VERSION: u32 = 2;
+pub(crate) const SNAPSHOT_VERSION: u32 = 5;
 const SNAPSHOT_FILE: &str = "content-index-v4.prv4cnt1";
 const GEN_FILE: &str = "catalog.gen";
 
@@ -148,7 +149,15 @@ impl IndexState {
         if current_generation(store)? != scan {
             return Err(io::Error::other("a newer content scan has started"));
         }
-        let (header, metadata) = self.serialize_metadata();
+        let mut arena_comp = Vec::with_capacity(self.body_arena.len() / 2);
+        compress_into(&self.body_arena, &mut arena_comp);
+        let (arena_payload, arena_is_comp): (&[u8], bool) =
+            if arena_comp.len() < self.body_arena.len() {
+                (&arena_comp, true)
+            } else {
+                (&self.body_arena, false)
+            };
+        let (header, metadata) = self.serialize_metadata(arena_payload.len() as u64, arena_is_comp);
         let tmp = store.join(format!(
             "{SNAPSHOT_FILE}.{}.{:p}.tmp",
             std::process::id(),
@@ -157,7 +166,7 @@ impl IndexState {
         let result = (|| {
             let mut file = File::create(&tmp)?;
             file.write_all(&header)?;
-            file.write_all(&self.body_arena)?;
+            file.write_all(arena_payload)?;
             file.write_all(&metadata)?;
             file.sync_all()?;
             drop(file);
@@ -220,22 +229,17 @@ impl IndexState {
         if let Some(&slot) = self.path_to_slot.get(&path) {
             let slot_u32 = slot as u32;
             self.update_extension_at(slot_u32, &path, directory);
+            let mut old_grams = Vec::new();
+            let mut old_valid = true;
             if self.docs[slot].has_body {
                 let mut old_raw = Vec::new();
-                let mut old_grams = Vec::new();
                 if self.decompress_body(slot, &mut old_raw).is_ok()
                     && let Ok(old_text) = std::str::from_utf8(&old_raw)
                 {
                     extract_document_grams(old_text, &mut old_grams);
-                    for &g in &old_grams {
-                        if let Some(list) = self.body_postings.get_mut(&g)
-                            && let Ok(pos) = list.binary_search(&slot_u32)
-                        {
-                            list.remove(pos);
-                        }
-                    }
                 } else {
                     self.dirty_postings = true;
+                    old_valid = false;
                 }
             }
             let doc = &mut self.docs[slot];
@@ -248,8 +252,57 @@ impl IndexState {
             doc.body_offset = body_offset;
             doc.body_comp_len = body_comp_len;
             doc.body_raw_len = body_raw_len;
-            if has_body {
-                for &g in body_grams {
+            let new_grams_sorted: Vec<u64> = if has_body {
+                let mut v = body_grams.to_vec();
+                v.sort_unstable();
+                v
+            } else {
+                Vec::new()
+            };
+            if old_valid {
+                old_grams.sort_unstable();
+                let new_grams = new_grams_sorted.as_slice();
+                // Two-pointer diff of sorted old_grams vs sorted new_grams:
+                // skips all unchanged grams (typically 95%+ on incremental edits).
+                let (mut i, mut j) = (0_usize, 0_usize);
+                while i < old_grams.len() && j < new_grams.len() {
+                    let og = old_grams[i];
+                    let ng = new_grams[j];
+                    if og == ng {
+                        i += 1;
+                        j += 1;
+                    } else if og < ng {
+                        if let Some(list) = self.body_postings.get_mut(&og)
+                            && let Ok(pos) = list.binary_search(&slot_u32)
+                        {
+                            list.remove(pos);
+                        }
+                        i += 1;
+                    } else {
+                        let list = self.body_postings.entry(ng).or_default();
+                        if let Err(pos) = list.binary_search(&slot_u32) {
+                            list.insert(pos, slot_u32);
+                        }
+                        j += 1;
+                    }
+                }
+                while i < old_grams.len() {
+                    if let Some(list) = self.body_postings.get_mut(&old_grams[i])
+                        && let Ok(pos) = list.binary_search(&slot_u32)
+                    {
+                        list.remove(pos);
+                    }
+                    i += 1;
+                }
+                while j < new_grams.len() {
+                    let list = self.body_postings.entry(new_grams[j]).or_default();
+                    if let Err(pos) = list.binary_search(&slot_u32) {
+                        list.insert(pos, slot_u32);
+                    }
+                    j += 1;
+                }
+            } else if has_body {
+                for &g in &new_grams_sorted {
                     let list = self.body_postings.entry(g).or_default();
                     if let Err(pos) = list.binary_search(&slot_u32) {
                         list.insert(pos, slot_u32);
@@ -500,16 +553,88 @@ impl IndexState {
         postings_map: &FxHashMap<u64, Vec<u32>>,
         grams: &[u64],
     ) -> Option<Vec<u32>> {
-        if grams.is_empty() {
-            return None;
-        }
-        let mut lists: Vec<&[u32]> = Vec::with_capacity(grams.len());
-        for &g in grams {
-            match postings_map.get(&g) {
-                Some(list) if !list.is_empty() => lists.push(list.as_slice()),
-                _ => return Some(Vec::new()), // Missing gram -> 0 candidates immediately!
+        match grams.len() {
+            0 => return None,
+            1 => {
+                return Some(
+                    postings_map
+                        .get(&grams[0])
+                        .map(|l| l.clone())
+                        .unwrap_or_default(),
+                );
             }
+            2 => {
+                let Some(a) = postings_map.get(&grams[0]).filter(|l| !l.is_empty()) else {
+                    return Some(Vec::new());
+                };
+                let Some(b) = postings_map.get(&grams[1]).filter(|l| !l.is_empty()) else {
+                    return Some(Vec::new());
+                };
+                let (small, large) = if a.len() <= b.len() {
+                    (a.as_slice(), b.as_slice())
+                } else {
+                    (b.as_slice(), a.as_slice())
+                };
+                let mut acc = Vec::with_capacity(small.len().min(256));
+                if small.len() * 8 < large.len() {
+                    let mut lo = 0_usize;
+                    for &x in small {
+                        if lo >= large.len() {
+                            break;
+                        }
+                        if large[lo] == x {
+                            acc.push(x);
+                            lo += 1;
+                        } else if large[lo] < x {
+                            match large[lo..].binary_search(&x) {
+                                Ok(idx) => {
+                                    acc.push(x);
+                                    lo += idx + 1;
+                                }
+                                Err(idx) => {
+                                    lo += idx;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let (mut i, mut j) = (0_usize, 0_usize);
+                    while i < small.len() && j < large.len() {
+                        match small[i].cmp(&large[j]) {
+                            std::cmp::Ordering::Equal => {
+                                acc.push(small[i]);
+                                i += 1;
+                                j += 1;
+                            }
+                            std::cmp::Ordering::Less => i += 1,
+                            std::cmp::Ordering::Greater => j += 1,
+                        }
+                    }
+                }
+                return Some(acc);
+            }
+            _ => {}
         }
+        let mut stack_lists: [&[u32]; 16] = [&[]; 16];
+        let mut heap_lists: Vec<&[u32]> = Vec::new();
+        let lists: &mut [&[u32]] = if grams.len() <= 16 {
+            for (idx, &g) in grams.iter().enumerate() {
+                match postings_map.get(&g) {
+                    Some(list) if !list.is_empty() => stack_lists[idx] = list.as_slice(),
+                    _ => return Some(Vec::new()),
+                }
+            }
+            &mut stack_lists[..grams.len()]
+        } else {
+            heap_lists.reserve(grams.len());
+            for &g in grams {
+                match postings_map.get(&g) {
+                    Some(list) if !list.is_empty() => heap_lists.push(list.as_slice()),
+                    _ => return Some(Vec::new()),
+                }
+            }
+            heap_lists.as_mut_slice()
+        };
         lists.sort_unstable_by_key(|l| l.len());
         let mut acc = lists[0].to_vec();
         for &next in &lists[1..] {
@@ -521,14 +646,16 @@ impl IndexState {
         Some(acc)
     }
 
-    fn serialize_metadata(&self) -> (Vec<u8>, Vec<u8>) {
-        let mut header = Vec::with_capacity(36);
+    fn serialize_metadata(&self, arena_disk_len: u64, arena_is_comp: bool) -> (Vec<u8>, Vec<u8>) {
+        let mut header = Vec::with_capacity(45);
         let out = &mut header;
         out.extend_from_slice(SNAPSHOT_MAGIC);
         put_u32(out, SNAPSHOT_VERSION);
         put_u64(out, self.next_file_id);
         put_u32(out, self.docs.len() as u32);
         put_u64(out, self.body_arena.len() as u64);
+        put_u64(out, arena_disk_len);
+        out.push(u8::from(arena_is_comp));
         put_u32(out, self.name_postings.len() as u32);
         put_u32(out, self.body_postings.len() as u32);
 
@@ -536,21 +663,43 @@ impl IndexState {
         let mut meta_raw = Vec::with_capacity(
             self.docs.len() * 64 + self.name_postings.len() * 12 + self.body_postings.len() * 12,
         );
+        let mut prev_id = 0_u64;
+        let mut prev_mod = 0_u128;
+        let mut prev_path: &[u8] = &[];
+        let mut expected_body_offset = 0_u64;
         for doc in &self.docs {
-            put_u64(&mut meta_raw, doc.id);
-            put_varint_u64(&mut meta_raw, doc.path.len() as u64);
-            meta_raw.extend_from_slice(doc.path.as_bytes());
+            let id_diff = doc.id.wrapping_sub(prev_id) as i64;
+            prev_id = doc.id;
+            put_zigzag_i64(&mut meta_raw, id_diff);
+            let pbytes = doc.path.as_bytes();
+            let common = prev_path
+                .iter()
+                .zip(pbytes.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            put_varint_u64(&mut meta_raw, common as u64);
+            put_varint_u64(&mut meta_raw, (pbytes.len() - common) as u64);
+            meta_raw.extend_from_slice(&pbytes[common..]);
+            prev_path = pbytes;
             put_varint_u64(&mut meta_raw, doc.size);
-            put_u128(&mut meta_raw, doc.modified_ns);
-            put_i64(&mut meta_raw, doc.seen);
+            let mod_diff = doc.modified_ns.wrapping_sub(prev_mod) as i128;
+            prev_mod = doc.modified_ns;
+            let mod_zz = ((mod_diff << 1) ^ (mod_diff >> 127)) as u128;
+            put_varint_u128(&mut meta_raw, mod_zz);
+            put_zigzag_i64(&mut meta_raw, doc.seen);
+            let contiguous = doc.has_body && doc.body_offset == expected_body_offset;
             let flags = (u8::from(doc.directory))
                 | (u8::from(doc.has_body) << 1)
-                | (u8::from(doc.foldable_non_ascii) << 2);
+                | (u8::from(doc.foldable_non_ascii) << 2)
+                | (u8::from(contiguous) << 3);
             meta_raw.push(flags);
             if doc.has_body {
-                put_varint_u64(&mut meta_raw, doc.body_offset);
+                if !contiguous {
+                    put_varint_u64(&mut meta_raw, doc.body_offset);
+                }
                 put_varint_u64(&mut meta_raw, u64::from(doc.body_comp_len));
                 put_varint_u64(&mut meta_raw, u64::from(doc.body_raw_len));
+                expected_body_offset = doc.body_offset.saturating_add(u64::from(doc.body_comp_len));
             }
         }
         serialize_postings(&self.name_postings, &mut meta_raw);
@@ -572,7 +721,7 @@ impl IndexState {
     fn deserialize(mut snapshot: Vec<u8>) -> io::Result<Self> {
         let bytes = snapshot.as_slice();
         let mut cur = 0_usize;
-        if bytes.len() < 36 || &bytes[0..8] != SNAPSHOT_MAGIC {
+        if bytes.len() < 45 || &bytes[0..8] != SNAPSHOT_MAGIC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid PRV4CNT1 magic",
@@ -589,14 +738,17 @@ impl IndexState {
         let next_file_id = read_u64(bytes, &mut cur)?;
         let doc_count = read_u32(bytes, &mut cur)? as usize;
         let arena_len = read_u64(bytes, &mut cur)? as usize;
+        let arena_disk_len = read_u64(bytes, &mut cur)? as usize;
+        let arena_is_comp = bytes[cur] != 0;
+        cur += 1;
         let name_gram_count = read_u32(bytes, &mut cur)? as usize;
         let body_gram_count = read_u32(bytes, &mut cur)? as usize;
 
-        if arena_len > bytes.len() - cur {
+        if arena_disk_len > bytes.len() - cur {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof arena"));
         }
         let arena_start = cur;
-        cur += arena_len;
+        cur += arena_disk_len;
 
         let meta_raw_len = read_u64(bytes, &mut cur)? as usize;
         let meta_comp_len = read_u64(bytes, &mut cur)? as usize;
@@ -609,8 +761,8 @@ impl IndexState {
             meta_raw_len,
             &mut meta_raw,
         )?;
-        if doc_count > meta_raw.len() / 35
-            || name_gram_count.saturating_add(body_gram_count) > meta_raw.len() / 9
+        if doc_count > meta_raw.len() / 6
+            || name_gram_count.saturating_add(body_gram_count) > meta_raw.len() / 2
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -623,18 +775,31 @@ impl IndexState {
         let mut path_to_slot =
             FxHashMap::with_capacity_and_hasher(doc_count, FxBuildHasher::default());
         let mut ext_postings: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+        let mut prev_id = 0_u64;
+        let mut prev_mod = 0_u128;
+        let mut prev_path_buf = Vec::<u8>::with_capacity(128);
+        let mut expected_body_offset = 0_u64;
         for slot in 0..doc_count {
-            let id = read_u64(&meta_raw, &mut mcur)?;
-            let path_len = read_varint_u64(&meta_raw, &mut mcur)? as usize;
-            if path_len > meta_raw.len() - mcur {
+            let id_diff = read_zigzag_i64(&meta_raw, &mut mcur)?;
+            let id = prev_id.wrapping_add(id_diff as u64);
+            prev_id = id;
+            let common = read_varint_u64(&meta_raw, &mut mcur)? as usize;
+            let suffix_len = read_varint_u64(&meta_raw, &mut mcur)? as usize;
+            if common > prev_path_buf.len() || suffix_len > meta_raw.len() - mcur {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof path"));
             }
-            let path = String::from_utf8(meta_raw[mcur..mcur + path_len].to_vec())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 path"))?;
-            mcur += path_len;
+            prev_path_buf.truncate(common);
+            prev_path_buf.extend_from_slice(&meta_raw[mcur..mcur + suffix_len]);
+            mcur += suffix_len;
+            let path = std::str::from_utf8(&prev_path_buf)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 path"))?
+                .to_owned();
             let size = read_varint_u64(&meta_raw, &mut mcur)?;
-            let modified_ns = read_u128(&meta_raw, &mut mcur)?;
-            let seen = read_i64(&meta_raw, &mut mcur)?;
+            let mod_zz = read_varint_u128(&meta_raw, &mut mcur)?;
+            let mod_diff = ((mod_zz >> 1) as i128) ^ -((mod_zz & 1) as i128);
+            let modified_ns = prev_mod.wrapping_add(mod_diff as u128);
+            prev_mod = modified_ns;
+            let seen = read_zigzag_i64(&meta_raw, &mut mcur)?;
             if mcur >= meta_raw.len() {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof flags"));
             }
@@ -643,14 +808,19 @@ impl IndexState {
             let directory = (flags & 1) != 0;
             let has_body = (flags & 2) != 0;
             let foldable_non_ascii = (flags & 4) != 0;
+            let contiguous = (flags & 8) != 0;
             let (body_offset, body_comp_len, body_raw_len) = if has_body {
-                (
-                    read_varint_u64(&meta_raw, &mut mcur)?,
-                    u32::try_from(read_varint_u64(&meta_raw, &mut mcur)?)
-                        .map_err(io::Error::other)?,
-                    u32::try_from(read_varint_u64(&meta_raw, &mut mcur)?)
-                        .map_err(io::Error::other)?,
-                )
+                let off = if contiguous {
+                    expected_body_offset
+                } else {
+                    read_varint_u64(&meta_raw, &mut mcur)?
+                };
+                let clen = u32::try_from(read_varint_u64(&meta_raw, &mut mcur)?)
+                    .map_err(io::Error::other)?;
+                let rlen = u32::try_from(read_varint_u64(&meta_raw, &mut mcur)?)
+                    .map_err(io::Error::other)?;
+                expected_body_offset = off.saturating_add(u64::from(clen));
+                (off, clen, rlen)
             } else {
                 (0, 0, 0)
             };
@@ -687,196 +857,30 @@ impl IndexState {
                 "unexpected snapshot metadata",
             ));
         }
-        snapshot.copy_within(arena_start..arena_start + arena_len, 0);
-        snapshot.truncate(arena_len);
+        let body_arena = if arena_is_comp {
+            let mut raw = Vec::new();
+            decompress_into(
+                &snapshot[arena_start..arena_start + arena_disk_len],
+                arena_len,
+                &mut raw,
+            )?;
+            raw
+        } else {
+            snapshot.copy_within(arena_start..arena_start + arena_len, 0);
+            snapshot.truncate(arena_len);
+            snapshot
+        };
 
         Ok(Self {
             next_file_id,
             docs,
             path_to_slot,
-            body_arena: snapshot,
+            body_arena,
             name_postings,
             ext_postings,
             body_postings,
             dirty_postings: false,
             dirty_snapshot: false,
         })
-    }
-}
-
-/// Fast two-pointer / galloping sorted `u32` slice intersection in-place.
-#[inline]
-fn intersect_sorted_in_place(acc: &mut Vec<u32>, other: &[u32]) {
-    let mut write = 0_usize;
-    let mut i = 0_usize;
-    let mut j = 0_usize;
-    let a_len = acc.len();
-    let b_len = other.len();
-    if b_len > a_len.saturating_mul(8) {
-        // Galloping / binary search when `other` is much larger than `acc`
-        for read in 0..a_len {
-            let target = acc[read];
-            if j >= b_len {
-                break;
-            }
-            match other[j..].binary_search(&target) {
-                Ok(pos) => {
-                    acc[write] = target;
-                    write += 1;
-                    j += pos + 1;
-                }
-                Err(pos) => {
-                    j += pos;
-                }
-            }
-        }
-    } else {
-        while i < a_len && j < b_len {
-            let a = acc[i];
-            let b = other[j];
-            if a == b {
-                acc[write] = a;
-                write += 1;
-                i += 1;
-                j += 1;
-            } else if a < b {
-                i += 1;
-            } else {
-                j += 1;
-            }
-        }
-    }
-    acc.truncate(write);
-}
-
-fn serialize_postings(map: &FxHashMap<u64, Vec<u32>>, out: &mut Vec<u8>) {
-    for (&gram, list) in map {
-        put_u64(out, gram);
-        put_varint_u64(out, list.len() as u64);
-        let mut prev = 0_u32;
-        for (i, &doc_id) in list.iter().enumerate() {
-            let delta = if i == 0 { doc_id } else { doc_id - prev };
-            prev = doc_id;
-            put_varint_u64(out, u64::from(delta));
-        }
-    }
-}
-
-fn deserialize_postings(
-    bytes: &[u8],
-    cur: &mut usize,
-    count: usize,
-    doc_count: usize,
-) -> io::Result<FxHashMap<u64, Vec<u32>>> {
-    let mut map = FxHashMap::with_capacity_and_hasher(count, FxBuildHasher::default());
-    for _ in 0..count {
-        let gram = read_u64(bytes, cur)?;
-        let len = read_varint_u64(bytes, cur)? as usize;
-        if len > doc_count || len > bytes.len() - *cur {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid posting list length",
-            ));
-        }
-        let mut list = Vec::with_capacity(len);
-        let mut prev = 0_u32;
-        for i in 0..len {
-            let delta = u32::try_from(read_varint_u64(bytes, cur)?).map_err(io::Error::other)?;
-            let val = prev
-                .checked_add(delta)
-                .filter(|val| (*val as usize) < doc_count && (i == 0 || delta != 0))
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid posting document id")
-                })?;
-            prev = val;
-            list.push(val);
-        }
-        map.insert(gram, list);
-    }
-    Ok(map)
-}
-
-#[inline]
-fn put_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_u64(out: &mut Vec<u8>, v: u64) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_i64(out: &mut Vec<u8>, v: i64) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_u128(out: &mut Vec<u8>, v: u128) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_varint_u64(out: &mut Vec<u8>, mut v: u64) {
-    while v >= 0x80 {
-        out.push(((v as u8) & 0x7f) | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
-#[inline]
-fn read_u32(bytes: &[u8], cur: &mut usize) -> io::Result<u32> {
-    if *cur + 4 > bytes.len() {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof u32"));
-    }
-    let v = u32::from_le_bytes(bytes[*cur..*cur + 4].try_into().unwrap());
-    *cur += 4;
-    Ok(v)
-}
-#[inline]
-fn read_u64(bytes: &[u8], cur: &mut usize) -> io::Result<u64> {
-    if *cur + 8 > bytes.len() {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof u64"));
-    }
-    let v = u64::from_le_bytes(bytes[*cur..*cur + 8].try_into().unwrap());
-    *cur += 8;
-    Ok(v)
-}
-#[inline]
-fn read_i64(bytes: &[u8], cur: &mut usize) -> io::Result<i64> {
-    if *cur + 8 > bytes.len() {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof i64"));
-    }
-    let v = i64::from_le_bytes(bytes[*cur..*cur + 8].try_into().unwrap());
-    *cur += 8;
-    Ok(v)
-}
-#[inline]
-fn read_u128(bytes: &[u8], cur: &mut usize) -> io::Result<u128> {
-    if *cur + 16 > bytes.len() {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof u128"));
-    }
-    let v = u128::from_le_bytes(bytes[*cur..*cur + 16].try_into().unwrap());
-    *cur += 16;
-    Ok(v)
-}
-#[inline]
-fn read_varint_u64(bytes: &[u8], cur: &mut usize) -> io::Result<u64> {
-    let mut out = 0_u64;
-    let mut shift = 0_u32;
-    loop {
-        if *cur >= bytes.len() || shift >= 64 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof varint"));
-        }
-        let b = bytes[*cur];
-        *cur += 1;
-        if shift == 63 && b > 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "varint overflow",
-            ));
-        }
-        out |= u64::from(b & 0x7f) << shift;
-        if (b & 0x80) == 0 {
-            return Ok(out);
-        }
-        shift += 7;
     }
 }
