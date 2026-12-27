@@ -352,7 +352,7 @@ impl MetadataIndex {
     pub fn build(records: Vec<MetadataRecord>) -> Result<Self, MetadataError> {
         let strictly_increasing = records.windows(2).all(|w| w[0].file_id < w[1].file_id);
         if !strictly_increasing {
-            let mut seen: HashSet<u64, crate::content_index::storage::FxBuildHasher> =
+            let mut seen: HashSet<u64, crate::hash::FxBuildHasher> =
                 HashSet::with_capacity_and_hasher(records.len(), Default::default());
             for record in &records {
                 if !seen.insert(record.file_id) {
@@ -903,7 +903,7 @@ impl MetadataFieldIndex {
     fn build(strings: &[Option<&[u8]>]) -> Self {
         let entry_count = strings.len();
         let mut dense = vec![0_u64; GLOBAL_TRIGRAM_WORDS];
-        let mut q3_df: crate::content_index::storage::FxHashMap<u32, u16> =
+        let mut q3_df: crate::hash::FxHashMap<u32, u16> =
             HashMap::with_capacity_and_hasher(entry_count.min(131_072), Default::default());
         let mut q45_bloom = MetadataBloom::new(entry_count);
         let mut q45_sketch = MetadataQ45Sketch::new();
@@ -955,7 +955,7 @@ impl MetadataFieldIndex {
                 q3_heap.push(score);
             }
         }
-        let mut q3_postings: crate::content_index::storage::FxHashMap<u64, Vec<u32>> =
+        let mut q3_postings: crate::hash::FxHashMap<u64, Vec<u32>> =
             HashMap::with_capacity_and_hasher(q3_heap.len(), Default::default());
         for (_, _, key) in q3_heap.into_vec() {
             q3_postings.insert(key as u64, Vec::new());
@@ -964,7 +964,7 @@ impl MetadataFieldIndex {
         let q45_budget = entry_count.saturating_mul(Q45_BUDGET_BYTES_PER_ENTRY);
         let q45_pool_limit = q45_budget.saturating_div(8).clamp(1, Q45_POOL_MAX);
         let mut q45_heap = BinaryHeap::<(u16, u64, u64)>::new();
-        let mut q45_seen: HashSet<u64, crate::content_index::storage::FxBuildHasher> =
+        let mut q45_seen: HashSet<u64, crate::hash::FxBuildHasher> =
             HashSet::with_capacity_and_hasher(q45_pool_limit, Default::default());
         let mut consider_q45 = |key: u64| {
             let estimate = q45_sketch.estimate(key);
@@ -1008,7 +1008,7 @@ impl MetadataFieldIndex {
                 }
             }
         }
-        let mut q45_postings: crate::content_index::storage::FxHashMap<u64, Vec<u32>> =
+        let mut q45_postings: crate::hash::FxHashMap<u64, Vec<u32>> =
             HashMap::with_capacity_and_hasher(q45_heap.len(), Default::default());
         for (_, _, key) in q45_heap.into_vec() {
             q45_postings.insert(key, Vec::new());

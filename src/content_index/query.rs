@@ -77,8 +77,12 @@ pub(crate) fn has_foldable_non_ascii(bytes: &[u8]) -> bool {
                 | 0x30A1..=0x30FC // Katakana including ・ and ー
                 | 0x3400..=0x4DBF // CJK Extension A
                 | 0x4E00..=0x9FFF // CJK Unified Ideographs
-                | 0xFF01..=0xFF60 // Fullwidth ASCII & punctuation
+                | 0xFF01..=0xFF20 // Fullwidth ASCII & punctuation (below fullwidth letters)
+                | 0xFF3B..=0xFF60 // Fullwidth symbols/punctuation (above fullwidth letters)
         ) {
+            // NOTE: U+FF21..=U+FF3A (fullwidth uppercase) case-fold to
+            // U+FF41..=U+FF5A, so they are deliberately NOT in the safe
+            // ranges above and correctly report `true` here.
             return true;
         }
     }
@@ -136,18 +140,13 @@ impl CompiledNameQuery {
             });
         }
         let mut groups = Vec::new();
-        for group_str in request.file_query.split('|') {
-            let mut terms = Vec::new();
-            for (i, part) in group_str.split('"').enumerate() {
-                if i % 2 == 1 {
-                    terms.push(compile_catalog_term(part, request, whole_word));
-                } else {
-                    for token in part.split_whitespace() {
-                        terms.push(compile_catalog_term(token, request, whole_word));
-                    }
-                }
-            }
-            groups.push(terms);
+        for group_tokens in tokenize_catalog_expr(expr) {
+            groups.push(
+                group_tokens
+                    .into_iter()
+                    .map(|token| compile_catalog_term(&token, request, whole_word))
+                    .collect(),
+            );
         }
         Ok(Self::OrGroups {
             groups,
@@ -220,7 +219,7 @@ impl CompiledNameQuery {
     }
 
     /// Extracts an optional safe substring anchor for pre-filtering via the name gram index.
-    pub(crate) fn anchor_grams(&self, request: &GuiSearchRequest) -> Vec<u64> {
+    pub(crate) fn anchor_grams(&self, _request: &GuiSearchRequest) -> Vec<u64> {
         match self {
             Self::MatchAll => Vec::new(),
             Self::Regex { pattern, .. } => {
@@ -236,16 +235,44 @@ impl CompiledNameQuery {
                 }
                 grams
             }
-            Self::OrGroups { .. } => {
-                let expr = request.file_query.trim();
-                if expr.contains(['|', '!', '*', '?', ':', '"', '\\', '/']) {
-                    Vec::new()
-                } else {
-                    let anchor = expr
-                        .split_whitespace()
-                        .max_by_key(|t| t.len())
-                        .unwrap_or_default();
-                    extract_query_grams(anchor)
+            Self::OrGroups { groups, .. } => {
+                // Only a single AND group may supply an anchor: with OR
+                // groups, a literal from one group is not necessary for
+                // matches in the other groups.
+                if groups.len() != 1 {
+                    return Vec::new();
+                }
+                // Pick the longest positive literal anchor from the compiled
+                // terms. Negated terms and ext:/file:/folder: terms never
+                // restrict the result set positively, so they are skipped;
+                // wildcards contribute their longest mandatory literal run.
+                // This is only a prefilter: `matches_path` still verifies
+                // every candidate, so any positive literal is safe here.
+                let mut best: Option<&[u8]> = None;
+                for group in groups {
+                    for nt in group {
+                        if nt.negate {
+                            continue;
+                        }
+                        let literal: Option<&[u8]> = match &nt.term {
+                            CompiledTerm::Substring { needle, .. }
+                            | CompiledTerm::WholeWord { needle, .. }
+                            | CompiledTerm::ExactName(needle) => Some(needle),
+                            CompiledTerm::Wildcard { pattern, .. } => pattern.mandatory_literal(),
+                            CompiledTerm::FileOnly
+                            | CompiledTerm::FolderOnly
+                            | CompiledTerm::Extensions(_) => None,
+                        };
+                        if let Some(lit) = literal
+                            && (best.is_none() || lit.len() > best.unwrap().len())
+                        {
+                            best = Some(lit);
+                        }
+                    }
+                }
+                match best.and_then(|b| std::str::from_utf8(b).ok()) {
+                    Some(anchor) => extract_query_grams(anchor),
+                    None => Vec::new(),
                 }
             }
         }
@@ -282,6 +309,38 @@ fn file_name_str(path_str: &str) -> &str {
         Some(pos) if pos + 1 < path_str.len() => &path_str[pos + 1..],
         _ => path_str,
     }
+}
+
+/// Splits a catalog expression into OR groups of term strings, honouring
+/// double quotes: `|` and whitespace inside quotes stay part of a single
+/// term instead of splitting the expression.
+fn tokenize_catalog_expr(expr: &str) -> Vec<Vec<String>> {
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut current_group: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_quote = false;
+    let flush = |current: &mut String, group: &mut Vec<String>| {
+        if !current.is_empty() {
+            group.push(std::mem::take(current));
+        }
+    };
+    for ch in expr.chars() {
+        match ch {
+            '"' => {
+                flush(&mut current, &mut current_group);
+                in_quote = !in_quote;
+            }
+            '|' if !in_quote => {
+                flush(&mut current, &mut current_group);
+                groups.push(std::mem::take(&mut current_group));
+            }
+            _ if !in_quote && ch.is_whitespace() => flush(&mut current, &mut current_group),
+            _ => current.push(ch),
+        }
+    }
+    flush(&mut current, &mut current_group);
+    groups.push(current_group);
+    groups
 }
 
 fn compile_catalog_term(raw: &str, request: &GuiSearchRequest, whole_word: bool) -> NegatableTerm {
@@ -925,5 +984,38 @@ pub(crate) fn extract_document_grams(text: &str, out: &mut Vec<u64>) {
     if overflowed {
         out.sort_unstable();
         out.dedup();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenize_keeps_pipes_inside_quotes() {
+        assert_eq!(
+            tokenize_catalog_expr(r#""a|b" c|d"#),
+            vec![
+                vec!["a|b".to_string(), "c".to_string()],
+                vec!["d".to_string()]
+            ]
+        );
+        assert_eq!(
+            tokenize_catalog_expr("foo bar|baz"),
+            vec![
+                vec!["foo".to_string(), "bar".to_string()],
+                vec!["baz".to_string()]
+            ]
+        );
+        assert_eq!(tokenize_catalog_expr(""), vec![Vec::<String>::new()]);
+    }
+
+    #[test]
+    fn fullwidth_uppercase_needs_folding() {
+        // U+FF21..=U+FF3A fold to lowercase; fullwidth lowercase and CJK are safe.
+        assert!(has_foldable_non_ascii("\u{FF21}BC".as_bytes()));
+        assert!(!has_foldable_non_ascii("\u{FF41}bc".as_bytes()));
+        assert!(!has_foldable_non_ascii("\u{4E2D}\u{6587}".as_bytes()));
+        assert!(has_foldable_non_ascii("Stra\u{DF}e".as_bytes()));
     }
 }

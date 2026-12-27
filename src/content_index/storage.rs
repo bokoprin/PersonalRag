@@ -10,9 +10,7 @@
 use super::codec::*;
 use crate::content_index::compress::{compress_into, decompress_into};
 use crate::content_index::query::{extract_document_grams, has_foldable_non_ascii};
-use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::SystemTime;
@@ -22,28 +20,7 @@ pub(crate) const SNAPSHOT_VERSION: u32 = 5;
 const SNAPSHOT_FILE: &str = "content-index-v4.prv4cnt1";
 const GEN_FILE: &str = "catalog.gen";
 
-#[derive(Default)]
-pub(crate) struct FxHasher(u64);
-
-impl Hasher for FxHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-    }
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-pub(crate) type FxBuildHasher = BuildHasherDefault<FxHasher>;
-pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+use crate::hash::{FxBuildHasher, FxHashMap};
 
 fn lock_generation(store: &Path) -> io::Result<File> {
     let lock = OpenOptions::new()
@@ -124,6 +101,10 @@ pub(crate) struct IndexState {
     pub(crate) body_postings: FxHashMap<u64, Vec<u32>>,
     pub(crate) dirty_postings: bool,
     pub(crate) dirty_snapshot: bool,
+    /// Lazily-built sorted `(path, slot)` index used by
+    /// `preserve_unreadable_folder` to avoid O(N) full-doc scans.
+    pub(crate) sorted_path_index: Vec<(String, usize)>,
+    pub(crate) sorted_index_dirty: bool,
 }
 
 impl IndexState {
@@ -203,6 +184,39 @@ impl IndexState {
     /// Upserts a document whose body has already been LZ4-compressed and gram-extracted
     /// on a background worker thread.
     #[allow(clippy::too_many_arguments)]
+    /// Rebuilds the sorted path index from `docs` (called lazily).
+    pub(crate) fn rebuild_sorted_path_index(&mut self) {
+        self.sorted_path_index = self
+            .docs
+            .iter()
+            .enumerate()
+            .map(|(slot, doc)| (doc.path.clone(), slot))
+            .collect();
+        self.sorted_path_index
+            .sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        self.sorted_index_dirty = false;
+    }
+
+    /// Marks every unseen doc under `prefix` as seen for `scan` via binary
+    /// search over the sorted path index (O(log N + matches) instead of O(N)).
+    pub(crate) fn mark_seen_prefix(&mut self, scan: i64, prefix: &str) {
+        if self.sorted_index_dirty {
+            self.rebuild_sorted_path_index();
+        }
+        let start = self
+            .sorted_path_index
+            .partition_point(|(path, _)| path.as_str() < prefix);
+        for (path, slot) in &self.sorted_path_index[start..] {
+            if !path.starts_with(prefix) {
+                break;
+            }
+            if self.docs[*slot].seen < scan {
+                self.docs[*slot].seen = scan;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn upsert_precomputed(
         &mut self,
         path: String,
@@ -218,6 +232,7 @@ impl IndexState {
         body_grams: &[u64],
     ) -> usize {
         self.dirty_snapshot = true;
+        self.sorted_index_dirty = true;
         let (body_offset, body_comp_len, body_raw_len) = if has_body {
             let offset = self.body_arena.len() as u64;
             self.body_arena.extend_from_slice(comp_body);
@@ -357,6 +372,7 @@ impl IndexState {
         gram_buf: &mut Vec<u64>,
     ) -> usize {
         self.dirty_snapshot = true;
+        self.sorted_index_dirty = true;
         let (has_body, foldable_non_ascii, body_offset, body_comp_len, body_raw_len) =
             if let Some(text) = body {
                 let raw = text.as_bytes();
@@ -487,6 +503,7 @@ impl IndexState {
             return live.len();
         }
         self.dirty_snapshot = true;
+        self.sorted_index_dirty = true;
 
         let mut new_docs = Vec::with_capacity(self.docs.len());
         let mut new_arena = Vec::with_capacity(self.body_arena.len());
@@ -876,6 +893,8 @@ impl IndexState {
             body_postings,
             dirty_postings: false,
             dirty_snapshot: false,
+            sorted_path_index: Vec::new(),
+            sorted_index_dirty: true,
         })
     }
 }

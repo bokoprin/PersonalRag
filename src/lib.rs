@@ -4,6 +4,7 @@ pub mod content_index;
 pub mod extraction;
 pub mod governor;
 pub mod gui;
+pub mod hash;
 pub mod hyper;
 pub mod hyper_doc;
 pub mod incremental;
@@ -572,8 +573,7 @@ fn build_higher_ngram_accelerator(
     let mut sketch = HigherDfSketch::new();
     let mut key_cache = Vec::<Option<Vec<u64>>>::with_capacity(corpus.blocks.len());
     let mut cached_keys = 0_usize;
-    let mut block_key_scratch =
-        HashSet::<u64, crate::content_index::storage::FxBuildHasher>::default();
+    let mut block_key_scratch = HashSet::<u64, crate::hash::FxBuildHasher>::default();
 
     for block in &corpus.blocks {
         let keys = collect_block_higher_keys(corpus, block, &mut block_key_scratch);
@@ -606,7 +606,7 @@ fn build_higher_ngram_accelerator(
         .clamp(1, HIGHER_CANDIDATE_POOL_MAX);
 
     let mut heap = BinaryHeap::<(u8, u64, u64)>::new();
-    let mut selected_keys = HashSet::<u64, crate::content_index::storage::FxBuildHasher>::default();
+    let mut selected_keys = HashSet::<u64, crate::hash::FxBuildHasher>::default();
     selected_keys.reserve(pool_limit);
     for (block_index, block) in corpus.blocks.iter().enumerate() {
         let fallback;
@@ -640,7 +640,7 @@ fn build_higher_ngram_accelerator(
     let mut pool = heap.into_vec();
     pool.sort_unstable();
     let pool_keys = pool.iter().map(|item| item.2).collect::<Vec<_>>();
-    let mut pool_lookup = crate::content_index::storage::FxHashMap::<u64, usize>::default();
+    let mut pool_lookup = crate::hash::FxHashMap::<u64, usize>::default();
     pool_lookup.reserve(pool_keys.len());
     for (index, key) in pool_keys.iter().copied().enumerate() {
         pool_lookup.insert(key, index);
@@ -692,7 +692,7 @@ fn build_higher_ngram_accelerator(
 fn collect_block_higher_keys(
     corpus: &Corpus,
     block: &SearchBlock,
-    scratch: &mut HashSet<u64, crate::content_index::storage::FxBuildHasher>,
+    scratch: &mut HashSet<u64, crate::hash::FxBuildHasher>,
 ) -> Vec<u64> {
     scratch.clear();
     for unit_id in &block.unit_ids {
@@ -888,11 +888,10 @@ impl PrototypeIndex {
         let mut unigram = vec![0_u64; 256 * words_per_bitmap];
         let mut bigram = vec![0_u64; 65_536 * words_per_bitmap];
         let mut global_trigram_presence = vec![0_u64; GLOBAL_TRIGRAM_WORDS];
-        let mut trigram_df = crate::content_index::storage::FxHashMap::<u32, u8>::default();
+        let mut trigram_df = crate::hash::FxHashMap::<u32, u8>::default();
         trigram_df.reserve(65_536);
         let mut block_trigrams = Vec::with_capacity(block_count);
-        let mut tri_scratch =
-            HashSet::<u32, crate::content_index::storage::FxBuildHasher>::default();
+        let mut tri_scratch = HashSet::<u32, crate::hash::FxBuildHasher>::default();
 
         for (block_id, block) in corpus.blocks.iter().enumerate() {
             tri_scratch.clear();

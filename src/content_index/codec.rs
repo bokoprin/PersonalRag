@@ -1,7 +1,7 @@
 //! Binary encoding/decoding, varint, delta-compressed posting list codec,
 //! and sorted posting-list intersection primitives for `ContentIndex`.
 
-use super::storage::{FxBuildHasher, FxHashMap};
+use crate::hash::{FxBuildHasher, FxHashMap};
 use std::io;
 
 /// Fast two-pointer / galloping sorted `u32` slice intersection in-place.
@@ -201,12 +201,36 @@ pub(super) fn read_varint_u128(bytes: &[u8], cur: &mut usize) -> io::Result<u128
                 "eof varint128",
             ));
         }
+        // (overflow guard for shift == 126 is in the loop body below)
         let b = bytes[*cur];
         *cur += 1;
+        if shift == 126 && b > 3 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "varint128 overflow",
+            ));
+        }
         out |= u128::from(b & 0x7f) << shift;
         if (b & 0x80) == 0 {
             return Ok(out);
         }
         shift += 7;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varint_u128_roundtrip_and_overflow() {
+        let mut out = Vec::new();
+        put_varint_u128(&mut out, u128::MAX);
+        let mut cur = 0_usize;
+        assert_eq!(read_varint_u128(&out, &mut cur).unwrap(), u128::MAX);
+        // shift == 126 with b > 3 overflows u128 and must be rejected.
+        let bad = vec![0xff; 18];
+        let mut cur = 0_usize;
+        assert!(read_varint_u128(&bad, &mut cur).is_err());
     }
 }

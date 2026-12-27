@@ -419,10 +419,8 @@ impl PersistentIndex {
         let mut assembly_time = Duration::ZERO;
         let mut hits = Vec::new();
         let mut verification_bytes = 0_u64;
-        let mut seen_files =
-            HashSet::<u32, crate::content_index::storage::FxBuildHasher>::default();
-        let mut snippets_per_file =
-            HashMap::<u32, usize, crate::content_index::storage::FxBuildHasher>::default();
+        let mut seen_files = HashSet::<u32, crate::hash::FxBuildHasher>::default();
+        let mut snippets_per_file = HashMap::<u32, usize, crate::hash::FxBuildHasher>::default();
         let mut matched_locations_seen = 0_usize;
         let normalized_query = normalize_str(query, case_sensitive);
         let needle_bytes = normalized_query.bytes();
@@ -452,10 +450,8 @@ impl PersistentIndex {
             });
         let matcher = ExactMatcher::new(needle_bytes);
         let mut stop = query.is_empty();
-        let mut open_files =
-            HashMap::<u32, File, crate::content_index::storage::FxBuildHasher>::default();
-        let mut metadata_validated =
-            HashSet::<u32, crate::content_index::storage::FxBuildHasher>::default();
+        let mut open_files = HashMap::<u32, File, crate::hash::FxBuildHasher>::default();
+        let mut metadata_validated = HashSet::<u32, crate::hash::FxBuildHasher>::default();
         let mut span_buf = Vec::<u8>::with_capacity(64 * 1024);
         let needle_has_eol = needle_bytes.contains(&b'\n') || needle_bytes.contains(&b'\r');
 
@@ -947,7 +943,7 @@ impl PersistentIndex {
         span: &PersistentBlockSpan,
         override_path: Option<&Path>,
         validate_meta: bool,
-        open_files: &mut HashMap<u32, File, crate::content_index::storage::FxBuildHasher>,
+        open_files: &mut HashMap<u32, File, crate::hash::FxBuildHasher>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
         if let Some(verification) = self.verification.as_ref()

@@ -139,7 +139,7 @@ impl ContentIndex {
         scan: i64,
         sources: &[ContentSource],
         extractor: &ExtractorConfig,
-        stopped: &impl Fn() -> bool,
+        stopped: &(dyn Fn() -> bool + Sync),
     ) -> Result<ContentProgress> {
         let latest = current_generation(&self.store)?;
         if latest != scan {
@@ -209,6 +209,9 @@ impl ContentIndex {
                         let mut body_grams_arena = Vec::with_capacity(chunk.len() * 128);
                         let mut gram_tmp = Vec::with_capacity(2048);
                         for (source, path_str, wants_body) in chunk.iter_mut() {
+                            if stopped() {
+                                break;
+                            }
                             pacer.checkpoint();
                             let name_start = name_grams_arena.len();
                             if path_str.contains('\\') {
@@ -366,11 +369,7 @@ impl ContentIndex {
             folder.display().to_string().trim_end_matches(['\\', '/']),
             std::path::MAIN_SEPARATOR
         );
-        for doc in &mut self.state.docs {
-            if doc.seen < scan && doc.path.starts_with(&prefix) {
-                doc.seen = scan;
-            }
-        }
+        self.state.mark_seen_prefix(scan, &prefix);
         Ok(())
     }
 
@@ -725,7 +724,10 @@ mod tests {
     fn parallel_content_search_preserves_limit_and_more_semantics() {
         // 300 large-body docs (>= 16 KiB avg) so the parallel search path
         // is exercised; the needle appears in every body.
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let base = std::env::temp_dir().join(format!(
             "personalrag-parallel-{nonce}-{}",
             std::process::id()
@@ -743,7 +745,9 @@ mod tests {
             fs::write(&file, &body).unwrap();
             sources.push(ContentSource {
                 path: file,
-                size: fs::metadata(root.join(format!("doc_{i:03}.txt"))).unwrap().len(),
+                size: fs::metadata(root.join(format!("doc_{i:03}.txt")))
+                    .unwrap()
+                    .len(),
                 modified_ns: 1,
                 directory: false,
             });

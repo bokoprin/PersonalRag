@@ -498,6 +498,92 @@ fn main() {
         "V3_HYPER: build_ms={hyp_build_ms:.2} bytes={hyp_bytes} ratio_pct={hyp_ratio:.4} rare_us={h_rare_p50:.1} common_us={h_common_p50:.1} jp_us={h_jp_p50:.1} inc_us={h_inc_p50:.1}"
     );
 
+    // Large-corpus baseline (Step 0): 20k files, build / noop rescan /
+    // 100-file modify / checkpoint publish / frequent-term & CJK search.
+    // Enabled with PR_BENCH_LARGE=1 (off by default to keep CI fast).
+    if std::env::var_os("PR_BENCH_LARGE").is_some() {
+        let large_root = base.join("large_corpus");
+        let large_store = base.join("store_large");
+        fs::create_dir_all(&large_root).unwrap();
+        let (mut large_sources, large_bytes) = generate_corpus(&large_root, 20_000);
+        let t0 = Instant::now();
+        let mut lci = ContentIndex::open(&large_store).unwrap();
+        let generation = lci.begin_scan().unwrap();
+        for chunk in large_sources.chunks(128) {
+            lci.update_batch(generation, chunk, &extractor, &|| false)
+                .unwrap();
+        }
+        let large_docs = lci.finish_scan(generation).unwrap();
+        let large_build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t0 = Instant::now();
+        let generation = lci.begin_scan().unwrap();
+        for chunk in large_sources.chunks(128) {
+            lci.update_batch(generation, chunk, &extractor, &|| false)
+                .unwrap();
+        }
+        lci.finish_scan(generation).unwrap();
+        let large_noop_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        for src in large_sources.iter_mut().filter(|s| !s.directory).take(100) {
+            let mut bytes = fs::read(&src.path).unwrap();
+            bytes.extend_from_slice(b"\nLARGE_DELTA_MARKER_2026\n");
+            fs::write(&src.path, &bytes).unwrap();
+            src.size = bytes.len() as u64;
+            src.modified_ns += 9999;
+        }
+        let t0 = Instant::now();
+        let generation = lci.begin_scan().unwrap();
+        for chunk in large_sources.chunks(128) {
+            lci.update_batch(generation, chunk, &extractor, &|| false)
+                .unwrap();
+        }
+        // Checkpoint publish cost on a large index (mid-scan save).
+        let t_cp = Instant::now();
+        let published = lci.publish_checkpoint(generation).unwrap();
+        let large_cp_ms = t_cp.elapsed().as_secs_f64() * 1000.0;
+        lci.finish_scan(generation).unwrap();
+        let large_mod100_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (lc_common_p50, _) = bench_op(20, || {
+            let r = lci
+                .search(
+                    &GuiSearchRequest {
+                        content_query: "process_pipeline_chunk".into(),
+                        ..GuiSearchRequest::default()
+                    },
+                    false,
+                )
+                .unwrap();
+            assert_eq!(r.0.rows.len(), 100);
+        });
+        let (lc_jp_p50, _) = bench_op(20, || {
+            let r = lci
+                .search(
+                    &GuiSearchRequest {
+                        content_query: "給与".into(),
+                        ..GuiSearchRequest::default()
+                    },
+                    false,
+                )
+                .unwrap();
+            assert_eq!(r.0.rows.len(), 100);
+        });
+        let (lc_name_p50, _) = bench_op(20, || {
+            let r = lci
+                .search_names(
+                    &GuiSearchRequest {
+                        file_query: "module_042".into(),
+                        ..GuiSearchRequest::default()
+                    },
+                    false,
+                    false,
+                )
+                .unwrap();
+            assert!(!r.0.rows.is_empty());
+        });
+        println!(
+            "CI_LARGE: docs={large_docs} source_bytes={large_bytes} build_ms={large_build_ms:.2} noop_ms={large_noop_ms:.2} mod100_ms={large_mod100_ms:.2} checkpoint_ms={large_cp_ms:.2} published={published} common_us={lc_common_p50:.1} jp_us={lc_jp_p50:.1} name_us={lc_name_p50:.1}"
+        );
+    }
+
     println!("PEAK_RSS_KB: {}", read_vm_hwm_kb());
     let _ = fs::remove_dir_all(&base);
 }
