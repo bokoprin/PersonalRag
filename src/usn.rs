@@ -248,6 +248,14 @@ impl FrnTree {
         }
     }
 
+    /// Returns all `(file_id, parent_id, name, is_directory)` entries.
+    pub fn iter_all(&self) -> Vec<(u64, u64, String, bool)> {
+        self.nodes
+            .iter()
+            .map(|(file_id, node)| (*file_id, node.parent, node.name.clone(), node.is_directory))
+            .collect()
+    }
+
     pub fn is_directory(&self, file_id: u64) -> bool {
         self.nodes
             .get(&file_id)
