@@ -387,6 +387,163 @@ impl ContentIndex {
         let candidates = IndexState::intersect_postings(&self.state.body_postings, &grams);
 
         let limit = request.max_files.max(1);
+        let slots: Vec<usize> = match candidates {
+            Some(slots) => slots.into_iter().map(|s| s as usize).collect(),
+            None => (0..self.state.docs.len()).collect(),
+        };
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        // Parallel evaluation only pays off when per-candidate work is
+        // substantial (large bodies); for small bodies thread spawn/join
+        // overhead dominates and the sequential early-stop is faster.
+        let avg_body_len = if slots.is_empty() {
+            0
+        } else {
+            slots
+                .iter()
+                .map(|&s| self.state.docs[s].body_raw_len as u64)
+                .sum::<u64>()
+                / slots.len() as u64
+        };
+        if slots.len() >= 256 && threads > 1 && avg_body_len >= 16_384 {
+            // Parallel decompress + match in windows of `limit + 1` candidates,
+            // merged in slot order. A window is enough to fill `limit` matches
+            // (plus one extra to detect `more`), so dense queries never
+            // evaluate more candidates than the sequential path.
+            let state = &self.state;
+            let pattern = &pattern;
+            let name_filter = &name_filter;
+            let mut rows = Vec::with_capacity(limit.min(128));
+            let mut examined = 0_usize;
+            let mut more = false;
+            'chunks: for chunk in slots.chunks(limit + 1) {
+                if chunk.len() < 32 {
+                    // Small window: evaluate sequentially (thread spawn cost
+                    // would dominate).
+                    let mut body_buf = Vec::with_capacity(8192);
+                    let mut chunk_rows = Vec::new();
+                    for &slot in chunk {
+                        let doc = &state.docs[slot];
+                        if !doc.has_body {
+                            continue;
+                        }
+                        let path = Path::new(&doc.path);
+                        if !name_filter.matches_path(path, &doc.path, doc.directory) {
+                            continue;
+                        }
+                        examined += 1;
+                        if state.decompress_body(slot, &mut body_buf).is_err() {
+                            continue;
+                        }
+                        let body = if crate::simd::is_all_ascii(&body_buf) {
+                            // SAFETY: all bytes are < 0x80, hence valid UTF-8
+                            unsafe { std::str::from_utf8_unchecked(&body_buf) }
+                        } else {
+                            let Ok(s) = std::str::from_utf8(&body_buf) else {
+                                continue;
+                            };
+                            s
+                        };
+                        let matches = pattern.find_matches(path, body, doc.foldable_non_ascii);
+                        if matches.is_empty() {
+                            continue;
+                        }
+                        let (parent, name) = split_parent_name(&doc.path);
+                        chunk_rows.push(GuiResultRow {
+                            file_id: doc.id,
+                            name: name.to_owned(),
+                            relative_path: PathBuf::from(parent),
+                            absolute_path: PathBuf::from(&doc.path),
+                            size: doc.size,
+                            modified_ns: doc.modified_ns,
+                            kind: MetadataFileKind::File,
+                            matches,
+                        });
+                    }
+                    for row in chunk_rows {
+                        if rows.len() == limit {
+                            more = true;
+                            break 'chunks;
+                        }
+                        rows.push(row);
+                    }
+                    continue;
+                }
+                let sub_size = chunk.len().div_ceil(threads);
+                let mut chunk_results: Vec<(Vec<GuiResultRow>, usize)> = Vec::new();
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for sub in chunk.chunks(sub_size) {
+                        handles.push(scope.spawn(move || {
+                            let mut body_buf = Vec::with_capacity(8192);
+                            let mut out = Vec::new();
+                            let mut examined = 0_usize;
+                            for &slot in sub {
+                                let doc = &state.docs[slot];
+                                if !doc.has_body {
+                                    continue;
+                                }
+                                let path = Path::new(&doc.path);
+                                if !name_filter.matches_path(path, &doc.path, doc.directory) {
+                                    continue;
+                                }
+                                examined += 1;
+                                if state.decompress_body(slot, &mut body_buf).is_err() {
+                                    continue;
+                                }
+                                let body = if crate::simd::is_all_ascii(&body_buf) {
+                                    // SAFETY: all bytes are < 0x80, hence valid UTF-8
+                                    unsafe { std::str::from_utf8_unchecked(&body_buf) }
+                                } else {
+                                    let Ok(s) = std::str::from_utf8(&body_buf) else {
+                                        continue;
+                                    };
+                                    s
+                                };
+                                let matches =
+                                    pattern.find_matches(path, body, doc.foldable_non_ascii);
+                                if matches.is_empty() {
+                                    continue;
+                                }
+                                let (parent, name) = split_parent_name(&doc.path);
+                                out.push(GuiResultRow {
+                                    file_id: doc.id,
+                                    name: name.to_owned(),
+                                    relative_path: PathBuf::from(parent),
+                                    absolute_path: PathBuf::from(&doc.path),
+                                    size: doc.size,
+                                    modified_ns: doc.modified_ns,
+                                    kind: MetadataFileKind::File,
+                                    matches,
+                                });
+                            }
+                            (out, examined)
+                        }));
+                    }
+                    for handle in handles {
+                        chunk_results.push(handle.join().expect("content search worker"));
+                    }
+                });
+                for (chunk_rows, chunk_examined) in chunk_results {
+                    examined += chunk_examined;
+                    for row in chunk_rows {
+                        if rows.len() == limit {
+                            more = true;
+                            break 'chunks;
+                        }
+                        rows.push(row);
+                    }
+                }
+            }
+            let stats = GuiSearchStats {
+                elapsed: started.elapsed(),
+                candidate_content_hits: examined,
+                returned_files: rows.len(),
+                ..GuiSearchStats::default()
+            };
+            return Ok((GuiSearchResponse { rows, stats }, more));
+        }
         let mut rows = Vec::with_capacity(limit.min(128));
         let mut examined = 0_usize;
         let mut more = false;
@@ -436,17 +593,9 @@ impl ContentIndex {
             false
         };
 
-        if let Some(slots) = candidates {
-            for slot in slots {
-                if check_slot(slot as usize) {
-                    break;
-                }
-            }
-        } else {
-            for slot in 0..self.state.docs.len() {
-                if check_slot(slot) {
-                    break;
-                }
+        for slot in slots {
+            if check_slot(slot) {
+                break;
             }
         }
 
@@ -571,6 +720,68 @@ mod tests {
     use super::*;
     use crate::gui::GuiContentMode;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn parallel_content_search_preserves_limit_and_more_semantics() {
+        // 300 large-body docs (>= 16 KiB avg) so the parallel search path
+        // is exercised; the needle appears in every body.
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "personalrag-parallel-{nonce}-{}",
+            std::process::id()
+        ));
+        let root = base.join("root");
+        let store = base.join("store");
+        fs::create_dir_all(&root).unwrap();
+        let mut sources = Vec::new();
+        for i in 0..300 {
+            let file = root.join(format!("doc_{i:03}.txt"));
+            let mut body = String::from("NEEDLE_PARALLEL_42\n");
+            while body.len() < 20_000 {
+                body.push_str("filler line for large body documents\n");
+            }
+            fs::write(&file, &body).unwrap();
+            sources.push(ContentSource {
+                path: file,
+                size: fs::metadata(root.join(format!("doc_{i:03}.txt"))).unwrap().len(),
+                modified_ns: 1,
+                directory: false,
+            });
+        }
+        let mut index = ContentIndex::open(&store).unwrap();
+        let generation = index.begin_scan().unwrap();
+        index
+            .update_batch(generation, &sources, &ExtractorConfig::default(), &|| false)
+            .unwrap();
+        assert_eq!(index.finish_scan(generation).unwrap(), 300);
+        // limit=100 with 300 matches: exactly 100 rows, more=true.
+        let (response, more) = index
+            .search(
+                &GuiSearchRequest {
+                    content_query: "NEEDLE_PARALLEL_42".into(),
+                    max_files: 100,
+                    ..GuiSearchRequest::default()
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(response.rows.len(), 100);
+        assert!(more);
+        // limit above match count: all rows, more=false.
+        let (response, more) = index
+            .search(
+                &GuiSearchRequest {
+                    content_query: "NEEDLE_PARALLEL_42".into(),
+                    max_files: 500,
+                    ..GuiSearchRequest::default()
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(response.rows.len(), 300);
+        assert!(!more);
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn japanese_queries_and_previews_use_saved_text_across_restarts() {

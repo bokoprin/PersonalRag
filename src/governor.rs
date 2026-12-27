@@ -38,21 +38,15 @@ pub fn is_foreground_active() -> bool {
     ACTIVE_FOREGROUND_QUERIES.load(Ordering::Relaxed) > 0
 }
 
-/// Recommended thread count for background indexing so foreground CPU cores remain free.
-/// Always leaves headroom for the OS, UI thread, and other user applications.
+/// Recommended thread count for background indexing: use all available cores.
+/// Workers still run at reduced OS priority and yield cooperatively when a
+/// foreground search is active, so foreground responsiveness is preserved.
 #[inline]
 pub fn recommended_bg_threads() -> usize {
-    let available = std::thread::available_parallelism()
+    std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(2);
-    if available <= 2 {
-        1
-    } else if available <= 4 {
-        2
-    } else {
-        // Cap at half the logical cores (max 6) to avoid thermal/I/O saturation.
-        (available / 2).min(6)
-    }
+        .unwrap_or(2)
+        .max(1)
 }
 
 /// Adaptive pacing controller used inside background indexing loops.
