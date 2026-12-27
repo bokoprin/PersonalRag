@@ -10,9 +10,10 @@
 use super::codec::*;
 use crate::content_index::compress::{compress_into, decompress_into};
 use crate::content_index::query::{extract_document_grams, has_foldable_non_ascii};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub(crate) const SNAPSHOT_MAGIC: &[u8; 8] = b"PRV4CNT1";
@@ -105,9 +106,29 @@ pub(crate) struct IndexState {
     /// `preserve_unreadable_folder` to avoid O(N) full-doc scans.
     pub(crate) sorted_path_index: Vec<(String, usize)>,
     pub(crate) sorted_index_dirty: bool,
+    /// Slots upserted since the last persisted snapshot (for delta segments).
+    pub(crate) dirty_docs: Vec<u32>,
+    pub(crate) dirty_docs_set: HashSet<u32>,
 }
 
 impl IndexState {
+    /// Records `slot` as changed since the last persisted snapshot.
+    pub(crate) fn mark_dirty(&mut self, slot: usize) {
+        if self.dirty_docs_set.insert(slot as u32) {
+            self.dirty_docs.push(slot as u32);
+        }
+    }
+
+    /// Stamp of the delta-segment manifest (changes whenever a checkpoint
+    /// segment is published), used by `refresh()` to detect new segments.
+    pub(crate) fn segments_stamp(store: &Path) -> io::Result<Option<(SystemTime, u64)>> {
+        match fs::metadata(store.join("segments").join("manifest")) {
+            Ok(metadata) => Ok(Some((metadata.modified()?, metadata.len()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(crate) fn snapshot_stamp(store: &Path) -> io::Result<Option<(SystemTime, u64)>> {
         match fs::metadata(store.join(SNAPSHOT_FILE)) {
             Ok(metadata) => Ok(Some((metadata.modified()?, metadata.len()))),
@@ -117,15 +138,207 @@ impl IndexState {
     }
     pub(crate) fn load(store: &Path) -> io::Result<Self> {
         let path = store.join(SNAPSHOT_FILE);
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+        let mut state = match fs::read(&path) {
+            Ok(b) => Self::deserialize(b)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
             Err(e) => return Err(e),
         };
-        Self::deserialize(bytes)
+        // Apply delta segments (checkpoint writes) in scan order.
+        let seg_dir = store.join("segments");
+        if let Ok(entries) = fs::read_dir(&seg_dir) {
+            let mut names: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|ext| ext == "prv4cnt1"))
+                .collect();
+            names.sort();
+            for seg_path in names {
+                let seg_bytes = fs::read(&seg_path)?;
+                state.apply_delta_segment(&seg_bytes)?;
+            }
+        }
+        state.dirty_docs.clear();
+        state.dirty_docs_set.clear();
+        Ok(state)
     }
 
-    pub(crate) fn save(&self, store: &Path, scan: i64) -> io::Result<()> {
+    /// Writes only the documents changed since the last persisted snapshot
+    /// as a delta segment (`segments/seg-<scan>.prv4cnt1`), instead of
+    /// rewriting the whole snapshot on every checkpoint.
+    pub(crate) fn save_delta(&mut self, store: &Path, scan: i64) -> io::Result<bool> {
+        if self.dirty_docs.is_empty() {
+            return Ok(false);
+        }
+        let _guard = lock_generation(store)?;
+        if current_generation(store)? != scan {
+            return Err(io::Error::other("a newer content scan has started"));
+        }
+        let seg_dir = store.join("segments");
+        fs::create_dir_all(&seg_dir)?;
+        let mut slots: Vec<u32> = self.dirty_docs.clone();
+        slots.sort_unstable();
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"PRV4DLT1");
+        put_u32(&mut out, SNAPSHOT_VERSION);
+        put_u32(&mut out, slots.len() as u32);
+        let mut gram_buf: Vec<u64> = Vec::new();
+        let mut scratch: Vec<u8> = Vec::new();
+        for &slot_u32 in &slots {
+            let doc = &self.docs[slot_u32 as usize];
+            let path_bytes = doc.path.as_bytes();
+            put_varint_u64(&mut out, path_bytes.len() as u64);
+            out.extend_from_slice(path_bytes);
+            put_varint_u64(&mut out, doc.size);
+            put_varint_u128(&mut out, doc.modified_ns);
+            put_zigzag_i64(&mut out, doc.seen);
+            let flags = (u8::from(doc.directory))
+                | (u8::from(doc.has_body) << 1)
+                | (u8::from(doc.foldable_non_ascii) << 2);
+            out.push(flags);
+            if doc.has_body {
+                put_varint_u64(&mut out, u64::from(doc.body_comp_len));
+                put_varint_u64(&mut out, u64::from(doc.body_raw_len));
+                let start = doc.body_offset as usize;
+                let end = start + doc.body_comp_len as usize;
+                out.extend_from_slice(&self.body_arena[start..end]);
+            }
+            let norm_path = doc.path.replace('\\', "/");
+            extract_document_grams(&norm_path, &mut gram_buf);
+            put_varint_u64(&mut out, gram_buf.len() as u64);
+            for &g in &gram_buf {
+                put_varint_u64(&mut out, g);
+            }
+            if doc.has_body {
+                self.decompress_body(slot_u32 as usize, &mut scratch)?;
+                let text = std::str::from_utf8(&scratch)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "delta body utf8"))?;
+                extract_document_grams(text, &mut gram_buf);
+            } else {
+                gram_buf.clear();
+            }
+            put_varint_u64(&mut out, gram_buf.len() as u64);
+            for &g in &gram_buf {
+                put_varint_u64(&mut out, g);
+            }
+        }
+        let dest = seg_dir.join(format!("seg-{:020}.prv4cnt1", scan));
+        let tmp = seg_dir.join(format!(".seg-{scan}-{}.tmp", std::process::id()));
+        let result = (|| {
+            let mut file = File::create(&tmp)?;
+            file.write_all(&out)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, &dest)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result?;
+        // Manifest lets `refresh()` notice new delta segments.
+        let mut manifest = Vec::new();
+        if let Ok(entries) = fs::read_dir(&seg_dir) {
+            let mut names: Vec<String> = entries
+                .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+                .filter(|n| n.ends_with(".prv4cnt1"))
+                .collect();
+            names.sort();
+            for name in names {
+                manifest.extend_from_slice(name.as_bytes());
+                manifest.push(b'\n');
+            }
+        }
+        let _ = fs::write(seg_dir.join("manifest"), &manifest);
+        self.dirty_docs.clear();
+        self.dirty_docs_set.clear();
+        Ok(true)
+    }
+
+    /// Applies one delta segment to this state (used by `load`).
+    fn apply_delta_segment(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut cur = 0_usize;
+        if bytes.len() < 12 || &bytes[0..8] != b"PRV4DLT1" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid delta segment magic",
+            ));
+        }
+        cur += 8;
+        let version = read_u32(bytes, &mut cur)?;
+        if version != SNAPSHOT_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported delta segment version",
+            ));
+        }
+        let count = read_u32(bytes, &mut cur)? as usize;
+        for _ in 0..count {
+            let path_len = read_varint_u64(bytes, &mut cur)? as usize;
+            if cur + path_len > bytes.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "eof delta path",
+                ));
+            }
+            let path = std::str::from_utf8(&bytes[cur..cur + path_len])
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "delta path utf8"))?
+                .to_owned();
+            cur += path_len;
+            let size = read_varint_u64(bytes, &mut cur)?;
+            let modified_ns = read_varint_u128(bytes, &mut cur)?;
+            let seen = read_zigzag_i64(bytes, &mut cur)?;
+            if cur >= bytes.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "eof delta flags",
+                ));
+            }
+            let flags = bytes[cur];
+            cur += 1;
+            let directory = (flags & 1) != 0;
+            let has_body = (flags & 2) != 0;
+            let foldable = (flags & 4) != 0;
+            let (comp_body, raw_len) = if has_body {
+                let comp_len = read_varint_u64(bytes, &mut cur)? as usize;
+                let raw_len = read_varint_u64(bytes, &mut cur)? as u32;
+                if cur + comp_len > bytes.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "eof delta body",
+                    ));
+                }
+                let body = bytes[cur..cur + comp_len].to_vec();
+                cur += comp_len;
+                (body, raw_len)
+            } else {
+                (Vec::new(), 0)
+            };
+            let mut name_grams = Vec::new();
+            let n_count = read_varint_u64(bytes, &mut cur)? as usize;
+            for _ in 0..n_count {
+                name_grams.push(read_varint_u64(bytes, &mut cur)?);
+            }
+            let mut body_grams = Vec::new();
+            let b_count = read_varint_u64(bytes, &mut cur)? as usize;
+            for _ in 0..b_count {
+                body_grams.push(read_varint_u64(bytes, &mut cur)?);
+            }
+            self.upsert_precomputed(
+                path,
+                size,
+                modified_ns,
+                seen,
+                directory,
+                has_body,
+                foldable,
+                &comp_body,
+                raw_len,
+                &name_grams,
+                &body_grams,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save(&mut self, store: &Path, scan: i64) -> io::Result<()> {
         let _guard = lock_generation(store)?;
         if current_generation(store)? != scan {
             return Err(io::Error::other("a newer content scan has started"));
@@ -156,7 +369,12 @@ impl IndexState {
         if result.is_err() {
             let _ = fs::remove_file(tmp);
         }
-        result
+        result?;
+        // A full snapshot supersedes all delta segments.
+        let _ = fs::remove_dir_all(store.join("segments"));
+        self.dirty_docs.clear();
+        self.dirty_docs_set.clear();
+        Ok(())
     }
 
     #[inline]
@@ -324,6 +542,7 @@ impl IndexState {
                     }
                 }
             }
+            self.mark_dirty(slot);
             slot
         } else {
             self.next_file_id += 1;
@@ -355,6 +574,7 @@ impl IndexState {
                 body_comp_len,
                 body_raw_len,
             });
+            self.mark_dirty(slot);
             slot
         }
     }
@@ -426,6 +646,7 @@ impl IndexState {
                     }
                 }
             }
+            self.mark_dirty(slot);
             slot
         } else {
             self.next_file_id += 1;
@@ -460,6 +681,7 @@ impl IndexState {
                 body_comp_len,
                 body_raw_len,
             });
+            self.mark_dirty(slot);
             slot
         }
     }
@@ -504,6 +726,8 @@ impl IndexState {
         }
         self.dirty_snapshot = true;
         self.sorted_index_dirty = true;
+        self.dirty_docs.clear();
+        self.dirty_docs_set.clear();
 
         let mut new_docs = Vec::with_capacity(self.docs.len());
         let mut new_arena = Vec::with_capacity(self.body_arena.len());
@@ -895,6 +1119,8 @@ impl IndexState {
             dirty_snapshot: false,
             sorted_path_index: Vec::new(),
             sorted_index_dirty: true,
+            dirty_docs: Vec::new(),
+            dirty_docs_set: HashSet::new(),
         })
     }
 }

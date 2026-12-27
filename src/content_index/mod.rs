@@ -69,6 +69,7 @@ pub struct ContentIndex {
     gram_scratch: Vec<u64>,
     pacer: BackgroundPacer,
     snapshot_stamp: Option<(SystemTime, u64)>,
+    segments_stamp: Option<(SystemTime, u64)>,
 }
 
 impl ContentIndex {
@@ -83,6 +84,7 @@ impl ContentIndex {
     fn open_inner(store: &Path, rebuild_invalid: bool) -> Result<Self> {
         fs::create_dir_all(store)?;
         let snapshot_stamp = IndexState::snapshot_stamp(store)?;
+        let segments_stamp = IndexState::segments_stamp(store)?;
         let state = match IndexState::load(store) {
             Ok(state) => state,
             Err(error)
@@ -105,6 +107,7 @@ impl ContentIndex {
             gram_scratch: Vec::with_capacity(2048),
             pacer: BackgroundPacer::low_impact(),
             snapshot_stamp,
+            segments_stamp,
         })
     }
 
@@ -112,24 +115,28 @@ impl ContentIndex {
         Ok(next_generation(&self.store)?)
     }
 
-    /// Refreshes an already open reader after a complete snapshot is published.
+    /// Refreshes an already open reader after a snapshot or delta segment
+    /// is published.
     pub fn refresh(&mut self) -> Result<()> {
         let stamp = IndexState::snapshot_stamp(&self.store)?;
-        if self.snapshot_stamp != stamp {
+        let seg_stamp = IndexState::segments_stamp(&self.store)?;
+        if self.snapshot_stamp != stamp || self.segments_stamp != seg_stamp {
             self.state = IndexState::load(&self.store)?;
             self.snapshot_stamp = stamp;
+            self.segments_stamp = seg_stamp;
         }
         Ok(())
     }
 
     /// Makes the files processed so far searchable without pruning files yet to be scanned.
+    /// Writes only changed documents as a delta segment.
     pub fn publish_checkpoint(&mut self, scan: i64) -> Result<bool> {
-        if !self.state.dirty_snapshot {
+        if self.state.dirty_docs.is_empty() {
             return Ok(false);
         }
-        self.state.save(&self.store, scan)?;
+        let published = self.state.save_delta(&self.store, scan)?;
         self.state.dirty_snapshot = false;
-        Ok(true)
+        Ok(published)
     }
 
     pub fn update_batch(
@@ -364,7 +371,8 @@ impl ContentIndex {
             self.state.docs.iter().filter(|d| d.has_body).count()
         };
         if latest == scan {
-            self.publish_checkpoint(scan)?;
+            self.state.save(&self.store, scan)?;
+            self.state.dirty_snapshot = false;
         }
         Ok(with_body)
     }
@@ -793,6 +801,77 @@ mod tests {
             .unwrap();
         assert_eq!(response.rows.len(), 300);
         assert!(!more);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn delta_segment_checkpoint_is_visible_after_reopen() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("personalrag-delta-{nonce}-{}", std::process::id()));
+        let root = base.join("root");
+        let store = base.join("store");
+        fs::create_dir_all(&root).unwrap();
+        let file_a = root.join("a.txt");
+        let file_b = root.join("b.txt");
+        fs::write(&file_a, "alpha original").unwrap();
+        fs::write(&file_b, "beta original").unwrap();
+        let src = |path: &Path, stamp| ContentSource {
+            path: path.to_path_buf(),
+            size: fs::metadata(path).unwrap().len(),
+            modified_ns: stamp,
+            directory: false,
+        };
+        let config = ExtractorConfig::default();
+        let mut index = ContentIndex::open(&store).unwrap();
+        let generation = index.begin_scan().unwrap();
+        index
+            .update_batch(
+                generation,
+                &[src(&file_a, 1), src(&file_b, 1)],
+                &config,
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(index.finish_scan(generation).unwrap(), 2);
+        drop(index);
+        // Second scan: change only file_a, publish a checkpoint (no finish).
+        fs::write(&file_a, "alpha changed delta marker").unwrap();
+        let mut index = ContentIndex::open(&store).unwrap();
+        let generation = index.begin_scan().unwrap();
+        index
+            .update_batch(generation, &[src(&file_a, 2)], &config, &|| false)
+            .unwrap();
+        assert!(index.publish_checkpoint(generation).unwrap());
+        drop(index);
+        // Reopen: delta segment must be applied (new content visible,
+        // untouched file still present).
+        let index = ContentIndex::open(&store).unwrap();
+        let (response, _) = index
+            .search(
+                &GuiSearchRequest {
+                    content_query: "changed delta marker".into(),
+                    ..GuiSearchRequest::default()
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(response.rows.len(), 1);
+        assert_eq!(response.rows[0].absolute_path, file_a);
+        let (response, _) = index
+            .search(
+                &GuiSearchRequest {
+                    content_query: "beta original".into(),
+                    ..GuiSearchRequest::default()
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(response.rows.len(), 1);
+        assert_eq!(response.rows[0].absolute_path, file_b);
         let _ = fs::remove_dir_all(&base);
     }
 
