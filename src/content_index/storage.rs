@@ -811,6 +811,26 @@ impl IndexState {
                 } else {
                     (b.as_slice(), a.as_slice())
                 };
+                // Dense-small case: membership-test the large list against a
+                // bitset of the small list (cache-friendly, no binary search).
+                if small.len() > 1024 && large.len() > small.len() * 4 {
+                    let words = large
+                        .last()
+                        .map(|&v| (v as usize).div_ceil(64))
+                        .unwrap_or(1)
+                        .max(1);
+                    let mut bits = vec![0_u64; words];
+                    for &x in small {
+                        bits[x as usize >> 6] |= 1_u64 << (x & 63);
+                    }
+                    let mut acc = Vec::with_capacity(small.len());
+                    for &x in large {
+                        if bits[x as usize >> 6] >> (x & 63) & 1 == 1 {
+                            acc.push(x);
+                        }
+                    }
+                    return Some(acc);
+                }
                 let mut acc = Vec::with_capacity(small.len().min(256));
                 if small.len() * 8 < large.len() {
                     let mut lo = 0_usize;
@@ -1122,5 +1142,49 @@ impl IndexState {
             dirty_docs: Vec::new(),
             dirty_docs_set: HashSet::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intersect_postings_bitset_dense_case() {
+        // small list has 2048 entries, large list has > 4x that: exercises
+        // the bitset membership path.
+        let mut map: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
+        let small: Vec<u32> = (0..2048).map(|i| i * 2).collect();
+        let large: Vec<u32> = (0..10_000).collect();
+        map.insert(1, small);
+        map.insert(2, large);
+        let result = IndexState::intersect_postings(&map, &[1, 2]).unwrap();
+        assert_eq!(result, (0..2048).map(|i| i * 2).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn intersect_postings_basic_cases() {
+        let mut map: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
+        map.insert(1, vec![1, 3, 5]);
+        map.insert(2, vec![3, 5, 7]);
+        map.insert(3, vec![5]);
+        assert_eq!(
+            IndexState::intersect_postings(&map, &[1, 2]).unwrap(),
+            vec![3, 5]
+        );
+        assert_eq!(
+            IndexState::intersect_postings(&map, &[1, 2, 3]).unwrap(),
+            vec![5]
+        );
+        assert_eq!(
+            IndexState::intersect_postings(&map, &[1]).unwrap(),
+            vec![1, 3, 5]
+        );
+        assert_eq!(IndexState::intersect_postings(&map, &[]), None);
+        assert!(
+            IndexState::intersect_postings(&map, &[99, 1])
+                .unwrap()
+                .is_empty()
+        );
     }
 }
