@@ -8,7 +8,7 @@
 //! - Atomic snapshot publish (`tmp` + `rename`) for lock-free concurrent readers
 
 use super::codec::*;
-use crate::content_index::compress::{compress_into, decompress_into};
+use crate::content_index::compress::{compress_into, decompress_into, decompress_into_limit};
 use crate::content_index::query::{extract_document_grams, has_foldable_non_ascii};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -375,6 +375,36 @@ impl IndexState {
         self.dirty_docs.clear();
         self.dirty_docs_set.clear();
         Ok(())
+    }
+
+    /// Decodes at most `limit` bytes of the doc's body into `scratch`.
+    /// Returns the number of bytes produced; `limit == usize::MAX` decodes
+    /// the full body. Used for early-exit literal matching.
+    pub(crate) fn decompress_body_prefix(
+        &self,
+        slot: usize,
+        scratch: &mut Vec<u8>,
+        limit: usize,
+    ) -> io::Result<usize> {
+        let doc = &self.docs[slot];
+        if !doc.has_body {
+            scratch.clear();
+            return Ok(0);
+        }
+        let start = doc.body_offset as usize;
+        let end = start + doc.body_comp_len as usize;
+        if end > self.body_arena.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "body slice out of bounds",
+            ));
+        }
+        decompress_into_limit(
+            &self.body_arena[start..end],
+            doc.body_raw_len as usize,
+            scratch,
+            limit,
+        )
     }
 
     #[inline]

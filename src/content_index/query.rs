@@ -720,6 +720,60 @@ fn find_whole_buffer_simd_matches(
     matches
 }
 
+/// Literal matching on a decoded prefix. Returns `None` when a match's
+/// line has no terminating `\n` inside the prefix yet (caller must decode
+/// more), `Some` otherwise. Only valid for the SIMD fast-path cases
+/// (pure-CJK / exact-UTF8-safe / ASCII non-foldable bodies).
+pub(crate) fn prefix_literal_matches(
+    path: &Path,
+    bytes: &[u8],
+    needle: &[u8],
+    case_sensitive: bool,
+    complete: bool,
+) -> Option<Vec<GuiMatch>> {
+    let mut matches = Vec::with_capacity(3);
+    let mut search_pos = 0_usize;
+    let mut counted_pos = 0_usize;
+    let mut line_num = 1_u32;
+    while matches.len() < 3 && search_pos < bytes.len() {
+        let rel = if case_sensitive {
+            simd::memmem_cs(&bytes[search_pos..], needle)
+        } else {
+            simd::memmem_ascii_ci(&bytes[search_pos..], needle)
+        };
+        let Some(rel) = rel else {
+            break;
+        };
+        let hit = search_pos + rel;
+        if simd::memchr(&bytes[hit..hit + needle.len()], b'\n').is_some()
+            || simd::memchr(&bytes[hit..hit + needle.len()], b'\r').is_some()
+        {
+            search_pos = hit + 1;
+            continue;
+        }
+        let line_end_rel = simd::memchr(&bytes[hit..], b'\n');
+        if line_end_rel.is_none() && !complete {
+            return None;
+        }
+        line_num += simd::count_byte(&bytes[counted_pos..hit], b'\n') as u32;
+        counted_pos = hit;
+        let line_start = simd::memrchr(&bytes[..hit], b'\n').map_or(0, |p| p + 1);
+        let mut line_end = line_end_rel.map_or(bytes.len(), |p| hit + p);
+        if line_end > line_start && bytes[line_end - 1] == b'\r' {
+            line_end -= 1;
+        }
+        // line_start/line_end are at ASCII boundaries of the original
+        // valid UTF-8 body, so this sub-slice is valid UTF-8.
+        let Ok(line_str) = std::str::from_utf8(&bytes[line_start..line_end]) else {
+            return None;
+        };
+        let col = (hit - line_start) as u32;
+        matches.push(format_gui_match(path, line_num, col, line_str));
+        search_pos = hit + 1;
+    }
+    Some(matches)
+}
+
 fn find_unicode_literal_matches(
     path: &Path,
     body: &str,

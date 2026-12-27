@@ -575,6 +575,69 @@ impl ContentIndex {
                 return false;
             }
             examined += 1;
+            // Early-exit prefix decode for SIMD fast-path literal queries:
+            // decode geometrically and stop once matches are fully formed.
+            let literal_fast = match &pattern {
+                CompiledContentPattern::Literal {
+                    needle,
+                    case_sensitive,
+                    ascii_only,
+                    exact_utf8_safe,
+                    pure_cjk_exact,
+                } if !needle.is_empty()
+                    && (*pure_cjk_exact
+                        || (*exact_utf8_safe && !doc.foldable_non_ascii)
+                        || (*ascii_only && !doc.foldable_non_ascii)) =>
+                {
+                    Some((needle.as_slice(), *case_sensitive))
+                }
+                _ => None,
+            };
+            if let Some((needle, case_sensitive)) = literal_fast {
+                let mut decode_limit = 16_384_usize;
+                loop {
+                    let Ok(decoded) =
+                        self.state
+                            .decompress_body_prefix(slot, &mut body_buf, decode_limit)
+                    else {
+                        return false;
+                    };
+                    let complete = decoded >= doc.body_raw_len as usize;
+                    if let Some(matches) = query::prefix_literal_matches(
+                        path,
+                        &body_buf[..decoded],
+                        needle,
+                        case_sensitive,
+                        complete,
+                    ) {
+                        if matches.is_empty() && complete {
+                            return false;
+                        }
+                        if !matches.is_empty() {
+                            if rows.len() == limit {
+                                more = true;
+                                return true;
+                            }
+                            let (parent, name) = split_parent_name(&doc.path);
+                            rows.push(GuiResultRow {
+                                file_id: doc.id,
+                                name: name.to_owned(),
+                                relative_path: PathBuf::from(parent),
+                                absolute_path: PathBuf::from(&doc.path),
+                                size: doc.size,
+                                modified_ns: doc.modified_ns,
+                                kind: MetadataFileKind::File,
+                                matches,
+                            });
+                            return false;
+                        }
+                    }
+                    if complete {
+                        return false;
+                    }
+                    decode_limit = (decode_limit * 2).max(decoded + 1);
+                }
+            }
             if self.state.decompress_body(slot, &mut body_buf).is_err() {
                 return false;
             }

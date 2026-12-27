@@ -244,7 +244,15 @@ fn emit_last_literals(lits: &[u8], out: &mut Vec<u8>) {
 }
 
 /// Decompresses an LZ4-style block into `out` (clears `out` first) up to `expected_len`.
-pub fn decompress_into(src: &[u8], expected_len: usize, out: &mut Vec<u8>) -> io::Result<()> {
+/// Decodes at most `limit` output bytes (stopping after the segment that
+/// crosses the limit). Returns the number of bytes produced. When `limit`
+/// is `usize::MAX` this is a full decode and the length is verified.
+pub fn decompress_into_limit(
+    src: &[u8],
+    expected_len: usize,
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<usize> {
     out.clear();
     // Every extended match-length byte contributes at most 255 output bytes.
     if expected_len > src.len().saturating_mul(255) {
@@ -298,6 +306,9 @@ pub fn decompress_into(src: &[u8], expected_len: usize, out: &mut Vec<u8>) -> io
         }
         ip += lit_len;
 
+        if out.len() >= limit {
+            return Ok(out.len());
+        }
         if ip >= len {
             break;
         }
@@ -379,13 +390,20 @@ pub fn decompress_into(src: &[u8], expected_len: usize, out: &mut Vec<u8>) -> io
                 out.set_len(old_len + match_len);
             }
         }
+        if out.len() >= limit {
+            return Ok(out.len());
+        }
     }
 
-    if out.len() != expected_len {
+    if limit == usize::MAX && out.len() != expected_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "lz4 decompressed length mismatch",
         ));
     }
-    Ok(())
+    Ok(out.len())
+}
+
+pub fn decompress_into(src: &[u8], expected_len: usize, out: &mut Vec<u8>) -> io::Result<()> {
+    decompress_into_limit(src, expected_len, out, usize::MAX).map(|_| ())
 }
