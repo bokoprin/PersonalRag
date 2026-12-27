@@ -50,7 +50,7 @@ pub(super) fn scan_content(
     let generation = index.begin_scan()?;
     let mut progress = ContentProgress::default();
     let mut directory_errors = 0;
-    let mut batch = Vec::with_capacity(128);
+    let mut batch = Vec::with_capacity(1024);
     let mut last_ui = Instant::now();
     let mut last_refresh = None;
     let stopped = || stop.load(Ordering::Relaxed);

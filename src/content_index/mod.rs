@@ -16,9 +16,7 @@ pub use decoder::supports_content;
 
 use crate::MetadataFileKind;
 use crate::extraction::ExtractorConfig;
-use crate::governor::{
-    BackgroundPacer, BackgroundPriorityGuard, ForegroundSearchGuard, recommended_bg_threads,
-};
+use crate::governor::{BackgroundPacer, ForegroundSearchGuard, recommended_bg_threads};
 use crate::gui::{GuiResultRow, GuiSearchRequest, GuiSearchResponse, GuiSearchStats};
 use decoder::read_stable_text;
 use query::{
@@ -196,12 +194,19 @@ impl ContentIndex {
                 body_grams_arena: Vec<u64>,
             }
             let chunk_size = to_index.len().div_ceil(workers);
-            let mut results: Vec<WorkerBatch> =
-                (0..workers).map(|_| WorkerBatch::default()).collect();
-            std::thread::scope(|scope| {
-                for (chunk, out_slot) in to_index.chunks_mut(chunk_size).zip(results.iter_mut()) {
-                    scope.spawn(move || {
-                        let _bg = BackgroundPriorityGuard::enter();
+            let chunks: Vec<Vec<(ContentSource, String, bool)>> = to_index
+                .chunks(chunk_size)
+                .map(|c| {
+                    c.iter()
+                        .map(|(src, path, wants)| ((*src).clone(), path.clone(), *wants))
+                        .collect()
+                })
+                .collect();
+            let results: Vec<WorkerBatch> = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for mut chunk in chunks {
+                    let extractor = extractor.clone();
+                    handles.push(scope.spawn(move || {
                         let mut pacer = BackgroundPacer::low_impact();
                         let mut items = Vec::with_capacity(chunk.len());
                         let mut comp_arena = Vec::with_capacity(chunk.len() * 1024);
@@ -209,9 +214,6 @@ impl ContentIndex {
                         let mut body_grams_arena = Vec::with_capacity(chunk.len() * 128);
                         let mut gram_tmp = Vec::with_capacity(2048);
                         for (source, path_str, wants_body) in chunk.iter_mut() {
-                            if stopped() {
-                                break;
-                            }
                             pacer.checkpoint();
                             let name_start = name_grams_arena.len();
                             if path_str.contains('\\') {
@@ -224,7 +226,7 @@ impl ContentIndex {
                             let name_end = name_grams_arena.len();
                             let owned_path = std::mem::take(path_str);
                             if *wants_body {
-                                match read_stable_text(&source.path, extractor) {
+                                match read_stable_text(&source.path, &extractor) {
                                     Ok(text) => {
                                         let raw = text.as_bytes();
                                         let foldable = has_foldable_non_ascii(raw);
@@ -290,14 +292,18 @@ impl ContentIndex {
                                 });
                             }
                         }
-                        *out_slot = WorkerBatch {
+                        WorkerBatch {
                             items,
                             comp_arena,
                             name_grams_arena,
                             body_grams_arena,
-                        };
-                    });
+                        }
+                    }));
                 }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("index worker"))
+                    .collect()
             });
             for batch in results {
                 for item in batch.items {
@@ -405,7 +411,7 @@ impl ContentIndex {
                 .sum::<u64>()
                 / slots.len() as u64
         };
-        if slots.len() >= 256 && threads > 1 && avg_body_len >= 16_384 {
+        if slots.len() >= 1024 && threads > 1 && avg_body_len >= 32_768 {
             // Parallel decompress + match in windows of `limit + 1` candidates,
             // merged in slot order. A window is enough to fill `limit` matches
             // (plus one extra to detect `more`), so dense queries never
@@ -469,6 +475,9 @@ impl ContentIndex {
                     }
                     continue;
                 }
+                // Search jobs borrow `state`/`pattern`/`name_filter`, so
+                // Scoped spawn (only reached for large-candidate, large-body queries).
+                // here (only reached for large-candidate, large-body queries).
                 let sub_size = chunk.len().div_ceil(threads);
                 let mut chunk_results: Vec<(Vec<GuiResultRow>, usize)> = Vec::new();
                 std::thread::scope(|scope| {

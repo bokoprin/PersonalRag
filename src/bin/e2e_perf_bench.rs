@@ -184,7 +184,7 @@ fn main() {
     let t0 = Instant::now();
     let mut ci = ContentIndex::open(&store_ci).unwrap();
     let gen1 = ci.begin_scan().unwrap();
-    for chunk in sources.chunks(128) {
+    for chunk in sources.chunks(1024) {
         ci.update_batch(gen1, chunk, &extractor, &|| false).unwrap();
     }
     let indexed_docs = ci.finish_scan(gen1).unwrap();
@@ -199,7 +199,7 @@ fn main() {
     // Incremental no-op rescan
     let t0 = Instant::now();
     let gen2 = ci.begin_scan().unwrap();
-    for chunk in sources.chunks(128) {
+    for chunk in sources.chunks(1024) {
         ci.update_batch(gen2, chunk, &extractor, &|| false).unwrap();
     }
     ci.finish_scan(gen2).unwrap();
@@ -215,7 +215,7 @@ fn main() {
     }
     let t0 = Instant::now();
     let gen3 = ci.begin_scan().unwrap();
-    for chunk in sources.chunks(128) {
+    for chunk in sources.chunks(1024) {
         ci.update_batch(gen3, chunk, &extractor, &|| false).unwrap();
     }
     ci.finish_scan(gen3).unwrap();
@@ -509,7 +509,7 @@ fn main() {
         let t0 = Instant::now();
         let mut lci = ContentIndex::open(&large_store).unwrap();
         let generation = lci.begin_scan().unwrap();
-        for chunk in large_sources.chunks(128) {
+        for chunk in large_sources.chunks(1024) {
             lci.update_batch(generation, chunk, &extractor, &|| false)
                 .unwrap();
         }
@@ -517,7 +517,7 @@ fn main() {
         let large_build_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t0 = Instant::now();
         let generation = lci.begin_scan().unwrap();
-        for chunk in large_sources.chunks(128) {
+        for chunk in large_sources.chunks(1024) {
             lci.update_batch(generation, chunk, &extractor, &|| false)
                 .unwrap();
         }
@@ -532,7 +532,7 @@ fn main() {
         }
         let t0 = Instant::now();
         let generation = lci.begin_scan().unwrap();
-        for chunk in large_sources.chunks(128) {
+        for chunk in large_sources.chunks(1024) {
             lci.update_batch(generation, chunk, &extractor, &|| false)
                 .unwrap();
         }
