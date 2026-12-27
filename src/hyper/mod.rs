@@ -120,7 +120,9 @@ mod mmap;
 mod search;
 
 use codec::*;
-pub use incremental::{IncrementalHit, IncrementalSearchSession, IncrementalUpdate, OwnedIncrementalState};
+pub use incremental::{
+    IncrementalHit, IncrementalSearchSession, IncrementalUpdate, OwnedIncrementalState,
+};
 use incremental::{extract_line_at, record_hit};
 pub use ingest::build_and_publish_hyper;
 use ingest::{base_line_at_offset, collect_files, compute_span_sub_window};
@@ -197,7 +199,6 @@ impl MmapPool {
         }
     }
 }
-
 
 pub(super) enum MmapSlice<'a> {
     Borrowed(&'a MmapView),

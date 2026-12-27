@@ -46,9 +46,9 @@ fn find_non_ascii_scalar(bytes: &[u8], start: usize) -> Option<usize> {
     while i + 8 <= bytes.len() {
         let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
         if (word & 0x8080_8080_8080_8080) != 0 {
-            for j in i..i + 8 {
-                if bytes[j] >= 0x80 {
-                    return Some(j);
+            for (offset, &b) in bytes[i..i + 8].iter().enumerate() {
+                if b >= 0x80 {
+                    return Some(i + offset);
                 }
             }
         }
@@ -375,7 +375,7 @@ unsafe fn memmem_cs_avx512(haystack: &[u8], needle: &[u8]) -> Option<usize> {
                 let pos = i + bit;
                 if nlen == 2
                     || (nlen == 3 && haystack[pos + 1] == needle[1])
-                    || (nlen >= 4 && &haystack[pos + 1..pos + last_idx] == &needle[1..last_idx])
+                    || (nlen >= 4 && haystack[pos + 1..pos + last_idx] == needle[1..last_idx])
                 {
                     return Some(pos);
                 }
@@ -386,7 +386,7 @@ unsafe fn memmem_cs_avx512(haystack: &[u8], needle: &[u8]) -> Option<usize> {
                 let pos = i + 64 + bit;
                 if nlen == 2
                     || (nlen == 3 && haystack[pos + 1] == needle[1])
-                    || (nlen >= 4 && &haystack[pos + 1..pos + last_idx] == &needle[1..last_idx])
+                    || (nlen >= 4 && haystack[pos + 1..pos + last_idx] == needle[1..last_idx])
                 {
                     return Some(pos);
                 }
@@ -406,7 +406,7 @@ unsafe fn memmem_cs_avx512(haystack: &[u8], needle: &[u8]) -> Option<usize> {
             let pos = i + bit;
             if nlen == 2
                 || (nlen == 3 && haystack[pos + 1] == needle[1])
-                || (nlen >= 4 && &haystack[pos + 1..pos + last_idx] == &needle[1..last_idx])
+                || (nlen >= 4 && haystack[pos + 1..pos + last_idx] == needle[1..last_idx])
             {
                 return Some(pos);
             }
@@ -441,7 +441,7 @@ unsafe fn memmem_cs_avx2(haystack: &[u8], needle: &[u8]) -> Option<usize> {
             let pos = i + bit;
             if nlen == 2
                 || (nlen == 3 && haystack[pos + 1] == needle[1])
-                || (nlen >= 4 && &haystack[pos + 1..pos + last_idx] == &needle[1..last_idx])
+                || (nlen >= 4 && haystack[pos + 1..pos + last_idx] == needle[1..last_idx])
             {
                 return Some(pos);
             }
@@ -666,9 +666,7 @@ unsafe fn fold_ascii_lower_if_ascii_avx2(src: &[u8], dst: &mut [u8]) -> bool {
 pub fn fold_ascii_lower_into(src: &[u8], dst: &mut Vec<u8>) {
     let len = src.len();
     dst.clear();
-    dst.reserve(len);
-    // SAFETY: every byte in `0..len` is initialized below before returning.
-    unsafe { dst.set_len(len) };
+    dst.resize(len, 0);
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx512bw") && len >= 64 {
@@ -693,9 +691,7 @@ pub fn fold_ascii_lower_into(src: &[u8], dst: &mut Vec<u8>) {
 pub fn try_fold_ascii_lower_into(src: &[u8], dst: &mut Vec<u8>) -> bool {
     let len = src.len();
     dst.clear();
-    dst.reserve(len);
-    // SAFETY: `dst` is only exposed to caller when this returns `true`, in which case all `0..len` bytes were written.
-    unsafe { dst.set_len(len) };
+    dst.resize(len, 0);
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx512bw") && len >= 64 {
@@ -1066,10 +1062,12 @@ fn scan_matches_cs_scalar<F>(
     let mut i = start;
     while i < limit {
         let b = haystack[i];
-        if b == first && haystack[i + last_idx] == last && &haystack[i..i + nlen] == needle {
-            if !on_match(i, line_no, (i - last_nl_end) as u32) {
-                return;
-            }
+        if b == first
+            && haystack[i + last_idx] == last
+            && &haystack[i..i + nlen] == needle
+            && !on_match(i, line_no, (i - last_nl_end) as u32)
+        {
+            return;
         }
         if b == b'\n' {
             line_no += 1;
@@ -1177,7 +1175,7 @@ unsafe fn scan_matches_cs_avx2<F>(
         while match_mask != 0 {
             let bit = match_mask.trailing_zeros() as usize;
             let pos = i + bit;
-            if nlen <= 3 || &haystack[pos + 1..pos + last_idx] == &needle[1..last_idx] {
+            if nlen <= 3 || haystack[pos + 1..pos + last_idx] == needle[1..last_idx] {
                 let before_nl = nl_mask & ((1_u32 << bit) - 1);
                 let hit_line = line_no + before_nl.count_ones();
                 let hit_line_start = if before_nl != 0 {
@@ -1257,10 +1255,9 @@ fn scan_matches_ascii_ci_scalar<F>(
         if b.to_ascii_lowercase() == first
             && haystack[i + last_idx].to_ascii_lowercase() == last
             && eq_ascii_ci(&haystack[i..i + nlen], needle_lower)
+            && !on_match(i, line_no, (i - last_nl_end) as u32)
         {
-            if !on_match(i, line_no, (i - last_nl_end) as u32) {
-                return;
-            }
+            return;
         }
         if b == b'\n' {
             line_no += 1;

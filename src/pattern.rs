@@ -64,7 +64,8 @@ impl RegexPattern {
             .max_by_key(|v| v.len())
             .cloned()
             .map(String::into_bytes);
-        let mandatory_literals: Vec<Vec<u8>> = all_lits.into_iter().map(String::into_bytes).collect();
+        let mandatory_literals: Vec<Vec<u8>> =
+            all_lits.into_iter().map(String::into_bytes).collect();
         let nfa = Nfa::compile(&ast)?;
         Ok(Self {
             nfa,
@@ -569,7 +570,10 @@ fn normalize_ast(ast: Ast, case_sensitive: bool) -> PatternResult<Ast> {
                 }
             }
             if !literal.is_empty() {
-                out.push(Ast::Literal(normalize_literal_fast(literal, case_sensitive)));
+                out.push(Ast::Literal(normalize_literal_fast(
+                    literal,
+                    case_sensitive,
+                )));
             }
             Ok(Ast::Concat(out))
         }
@@ -737,7 +741,11 @@ impl Nfa {
             queue[0] = 0;
             if pos < len && next != 0 {
                 let b = raw[pos];
-                let ch = if case_sensitive { b } else { b.to_ascii_lowercase() } as char;
+                let ch = if case_sensitive {
+                    b
+                } else {
+                    b.to_ascii_lowercase()
+                } as char;
                 let mut m = next;
                 while m != 0 {
                     let target = m.trailing_zeros() as usize;
@@ -792,7 +800,11 @@ impl Nfa {
             queue[0] = 0;
             if pos < len && next != 0 {
                 let b = raw[pos];
-                let ch = if case_sensitive { b } else { b.to_ascii_lowercase() } as char;
+                let ch = if case_sensitive {
+                    b
+                } else {
+                    b.to_ascii_lowercase()
+                } as char;
                 let mut m = next;
                 while m != 0 {
                     let target = m.trailing_zeros() as usize;
@@ -847,7 +859,11 @@ impl Nfa {
         for pos in (0..=len).rev() {
             current.fill(false);
             queue.clear();
-            let ch_at = if pos < len { Some(scalars.chars[pos]) } else { None };
+            let ch_at = if pos < len {
+                Some(scalars.chars[pos])
+            } else {
+                None
+            };
             for (state, inst) in self.insts.iter().enumerate() {
                 let truth = match inst {
                     Inst::Match => true,

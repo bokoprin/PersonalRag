@@ -335,7 +335,8 @@ fn compile_basic_term(term: &str, request: &GuiSearchRequest) -> CompiledTerm {
     let needle = normalize_str(term, request.case_sensitive).bytes().to_vec();
     let ascii_only = simd::is_all_ascii(&needle);
     let pure_cjk_exact = !ascii_only && std::str::from_utf8(&needle).is_ok_and(is_pure_cjk_exact);
-    let cjk_exact_safe = pure_cjk_exact || std::str::from_utf8(&needle).is_ok_and(is_exact_utf8_safe);
+    let cjk_exact_safe =
+        pure_cjk_exact || std::str::from_utf8(&needle).is_ok_and(is_exact_utf8_safe);
     CompiledTerm::Substring {
         needle,
         ascii_only,

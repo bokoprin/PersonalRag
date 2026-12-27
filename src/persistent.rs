@@ -446,9 +446,9 @@ impl PersistentIndex {
         let needle_pure_cjk = !needle_ascii
             && !needle_bytes.is_empty()
             && std::str::from_utf8(needle_bytes).is_ok_and(|text| {
-                text.chars().all(|c| {
-                    matches!(c as u32, 0x3000..=0x303F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF)
-                })
+                text.chars().all(
+                    |c| matches!(c as u32, 0x3000..=0x303F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF),
+                )
             });
         let matcher = ExactMatcher::new(needle_bytes);
         let mut stop = query.is_empty();
@@ -526,7 +526,8 @@ impl PersistentIndex {
                     let mut cur_line_start = 0_usize;
                     loop {
                         while scan_from < abs_pos {
-                            if let Some(nl) = crate::simd::memchr(&bytes[scan_from..abs_pos], b'\n') {
+                            if let Some(nl) = crate::simd::memchr(&bytes[scan_from..abs_pos], b'\n')
+                            {
                                 line_num += 1;
                                 scan_from += nl + 1;
                                 cur_line_start = scan_from;

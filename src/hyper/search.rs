@@ -1,5 +1,8 @@
 use super::*;
 
+type FilterCandidatesResult = (Vec<(usize, u8)>, bool, Option<usize>, Option<u8>);
+type VerifyResults = Vec<Mutex<Option<Result<(Vec<SearchHit>, u64)>>>>;
+
 impl HyperIndex {
     pub fn open(root: impl AsRef<Path>, index_path: impl AsRef<Path>) -> Result<Self> {
         // A retained Windows file mapping prevents replacing an existing index on reload.
@@ -626,7 +629,11 @@ impl HyperIndex {
 
     #[inline]
     #[cfg(not(windows))]
-    pub(super) fn get_plain_mmap_base(&self, file_id: u32, rel_path: &Path) -> Result<MmapSlice<'_>> {
+    pub(super) fn get_plain_mmap_base(
+        &self,
+        file_id: u32,
+        rel_path: &Path,
+    ) -> Result<MmapSlice<'_>> {
         let slot = &self.base_mmaps[file_id as usize];
         if let Some(view) = slot.get() {
             return Ok(MmapSlice::Borrowed(view));
@@ -634,16 +641,26 @@ impl HyperIndex {
         let full = self.root.join(rel_path);
         let view = MmapView::open(&full)?;
         let _ = slot.set(view);
-        Ok(MmapSlice::Borrowed(slot.get().expect("OnceLock initialized")))
+        Ok(MmapSlice::Borrowed(
+            slot.get().expect("OnceLock initialized"),
+        ))
     }
 
     #[cfg(windows)]
-    pub(super) fn get_plain_mmap_base(&self, file_id: u32, rel_path: &Path) -> Result<MmapSlice<'_>> {
+    pub(super) fn get_plain_mmap_base(
+        &self,
+        file_id: u32,
+        rel_path: &Path,
+    ) -> Result<MmapSlice<'_>> {
         Ok(MmapSlice::Owned(self.get_plain_mmap_at(file_id, rel_path)?))
     }
 
     #[cfg(windows)]
-    pub(super) fn get_plain_mmap_at(&self, _file_id: u32, rel_path: &Path) -> Result<Arc<MmapView>> {
+    pub(super) fn get_plain_mmap_at(
+        &self,
+        _file_id: u32,
+        rel_path: &Path,
+    ) -> Result<Arc<MmapView>> {
         // Unmap after verification so editors can overwrite a source between searches.
         Ok(Arc::new(MmapView::open(&self.root.join(rel_path))?))
     }
@@ -651,10 +668,10 @@ impl HyperIndex {
     #[cfg(not(windows))]
     #[inline]
     pub(super) fn get_plain_mmap_at(&self, file_id: u32, rel_path: &Path) -> Result<Arc<MmapView>> {
-        if let Ok(pool) = self.mmap_pool.lock() {
-            if let Some(hit) = pool.get(file_id) {
-                return Ok(hit);
-            }
+        if let Ok(pool) = self.mmap_pool.lock()
+            && let Some(hit) = pool.get(file_id)
+        {
+            return Ok(hit);
         }
         let full = self.root.join(rel_path);
         let view = Arc::new(MmapView::open(&full)?);
@@ -671,10 +688,10 @@ impl HyperIndex {
         rel_path: &Path,
         kind: DocKind,
     ) -> Result<Arc<Vec<u8>>> {
-        if let Ok(cache) = self.doc_cache.lock() {
-            if let Some(hit) = cache.get(file_id) {
-                return Ok(hit);
-            }
+        if let Ok(cache) = self.doc_cache.lock()
+            && let Some(hit) = cache.get(file_id)
+        {
+            return Ok(hit);
         }
         let full = self.root.join(rel_path);
         let extracted = Arc::new(hyper_doc::extract_logical_units_bytes(&full, kind)?);
@@ -757,10 +774,7 @@ impl HyperIndex {
         }
     }
 
-    pub(super) fn filter_candidates(
-        &self,
-        folded: &[u8],
-    ) -> (Vec<(usize, u8)>, bool, Option<usize>, Option<u8>) {
+    pub(super) fn filter_candidates(&self, folded: &[u8]) -> FilterCandidatesResult {
         if folded.is_empty() || self.block_count == 0 {
             return (Vec::new(), false, None, None);
         }
@@ -1005,46 +1019,48 @@ impl HyperIndex {
 
     /// Verifies a single contiguous byte slice for literal hits (shared by base spans & delta upserts).
     #[allow(clippy::too_many_arguments)]
-
-#[inline]
-fn is_exact_utf8_cjk_bytes(bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
-        return false;
-    }
-    let mut i = 0_usize;
-    let len = bytes.len();
-    while i < len {
-        let b0 = bytes[i];
-        if b0 < 0x80 {
-            if !matches!(b0, 0x20..=0x40 | 0x5B..=0x60 | 0x7B..=0x7E) {
-                return false;
-            }
-            i += 1;
-        } else if (b0 & 0xF0) == 0xE0 && i + 2 < len {
-            let b1 = bytes[i + 1];
-            let b2 = bytes[i + 2];
-            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
-                return false;
-            }
-            let cp = (((b0 & 0x0F) as u32) << 12) | (((b1 & 0x3F) as u32) << 6) | ((b2 & 0x3F) as u32);
-            if !matches!(
-                cp,
-                0x3000..=0x303F
-                    | 0x3041..=0x3096
-                    | 0x30A1..=0x30FC
-                    | 0x3400..=0x4DBF
-                    | 0x4E00..=0x9FFF
-            ) {
-                return false;
-            }
-            i += 3;
-        } else {
+    #[inline]
+    fn is_exact_utf8_cjk_bytes(bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
             return false;
         }
+        let mut i = 0_usize;
+        let len = bytes.len();
+        while i < len {
+            let b0 = bytes[i];
+            if b0 < 0x80 {
+                if !matches!(b0, 0x20..=0x40 | 0x5B..=0x60 | 0x7B..=0x7E) {
+                    return false;
+                }
+                i += 1;
+            } else if (b0 & 0xF0) == 0xE0 && i + 2 < len {
+                let b1 = bytes[i + 1];
+                let b2 = bytes[i + 2];
+                if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+                    return false;
+                }
+                let cp = (((b0 & 0x0F) as u32) << 12)
+                    | (((b1 & 0x3F) as u32) << 6)
+                    | ((b2 & 0x3F) as u32);
+                if !matches!(
+                    cp,
+                    0x3000..=0x303F
+                        | 0x3041..=0x3096
+                        | 0x30A1..=0x30FC
+                        | 0x3400..=0x4DBF
+                        | 0x4E00..=0x9FFF
+                ) {
+                    return false;
+                }
+                i += 3;
+            } else {
+                return false;
+            }
+        }
+        true
     }
-    true
-}
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn verify_slice_literal(
         span_bytes: &[u8],
         file_id: u32,
@@ -1166,7 +1182,7 @@ fn is_exact_utf8_cjk_bytes(bytes: &[u8]) -> bool {
                     true
                 };
                 if case_sensitive {
-                    simd::scan_matches_cs(tail, query_bytes, current_line, |p, l, c| emit(p, l, c));
+                    simd::scan_matches_cs(tail, query_bytes, current_line, &mut emit);
                 } else {
                     simd::scan_matches_ascii_ci(tail, query_bytes, current_line, |p, l, c| {
                         emit(p, l, c)
@@ -1182,9 +1198,9 @@ fn is_exact_utf8_cjk_bytes(bytes: &[u8]) -> bool {
         if !query_is_ascii
             && !query_bytes.is_empty()
             && std::str::from_utf8(query_bytes).is_ok_and(|qs| {
-                qs.chars().all(|c| {
-                    matches!(c as u32, 0x3000..=0x303F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF)
-                })
+                qs.chars().all(
+                    |c| matches!(c as u32, 0x3000..=0x303F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF),
+                )
             })
         {
             let mut search_pos = 0_usize;
@@ -1681,8 +1697,7 @@ fn is_exact_utf8_cjk_bytes(bytes: &[u8]) -> bool {
             let max_matches_cap = limits.map_or(usize::MAX, |l| l.max_matches_seen);
             let chunk_size = candidate_blocks.len().div_ceil(num_threads);
             let chunks: Vec<&[(usize, u8)]> = candidate_blocks.chunks(chunk_size).collect();
-            let results: Vec<Mutex<Option<Result<(Vec<SearchHit>, u64)>>>> =
-                (0..chunks.len()).map(|_| Mutex::new(None)).collect();
+            let results: VerifyResults = (0..chunks.len()).map(|_| Mutex::new(None)).collect();
 
             let ov_ref = &*ov;
             let stop_ref = &stop_flag;
@@ -1840,7 +1855,11 @@ fn is_exact_utf8_cjk_bytes(bytes: &[u8]) -> bool {
                         continue;
                     }
                     let entry = &self.files[sp.file_id as usize];
-                    let override_path = if ov.path_overrides.is_empty() { None } else { ov.path_overrides.get(&sp.file_id) };
+                    let override_path = if ov.path_overrides.is_empty() {
+                        None
+                    } else {
+                        ov.path_overrides.get(&sp.file_id)
+                    };
                     let rel_path = override_path
                         .map(PathBuf::as_path)
                         .unwrap_or(&entry.rel_path);
@@ -1850,7 +1869,8 @@ fn is_exact_utf8_cjk_bytes(bytes: &[u8]) -> bool {
                         doc_holder = self.get_doc_bytes_at(sp.file_id, rel_path, entry.kind)?;
                         doc_holder.as_slice()
                     } else if override_path.is_some() {
-                        mmap_holder = MmapSlice::Owned(self.get_plain_mmap_at(sp.file_id, rel_path)?);
+                        mmap_holder =
+                            MmapSlice::Owned(self.get_plain_mmap_at(sp.file_id, rel_path)?);
                         mmap_holder.as_slice()
                     } else {
                         mmap_holder = self.get_plain_mmap_base(sp.file_id, rel_path)?;
@@ -2024,10 +2044,10 @@ fn is_exact_utf8_cjk_bytes(bytes: &[u8]) -> bool {
 
         // 1) Delta upserts
         for up in ov.upserts.values() {
-            if let Some(folded) = folded_anchor.as_deref() {
-                if !up.may_match(folded) {
-                    continue;
-                }
+            if let Some(folded) = folded_anchor.as_deref()
+                && !up.may_match(folded)
+            {
+                continue;
             }
             let doc_holder;
             let mmap_holder;

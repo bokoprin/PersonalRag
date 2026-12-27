@@ -337,7 +337,7 @@ mod tests {
         for u in wide {
             out.extend_from_slice(&u.to_le_bytes());
         }
-        while out.len() % 4 != 0 {
+        while !out.len().is_multiple_of(4) {
             out.push(0);
         }
     }

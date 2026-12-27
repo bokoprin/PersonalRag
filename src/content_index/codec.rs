@@ -80,9 +80,9 @@ pub(super) fn deserialize_postings(
         let gram = if idx == 0 {
             gdelta
         } else {
-            prev_gram.checked_add(gdelta).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "gram delta overflow")
-            })?
+            prev_gram
+                .checked_add(gdelta)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "gram delta overflow"))?
         };
         prev_gram = gram;
         let len = read_varint_u64(bytes, cur)? as usize;
@@ -196,7 +196,10 @@ pub(super) fn read_varint_u128(bytes: &[u8], cur: &mut usize) -> io::Result<u128
     let mut shift = 0_u32;
     loop {
         if *cur >= bytes.len() || shift >= 128 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof varint128"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "eof varint128",
+            ));
         }
         let b = bytes[*cur];
         *cur += 1;

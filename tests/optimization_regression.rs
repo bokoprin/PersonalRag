@@ -30,13 +30,21 @@ fn opt_reg_compress_round_trip_edge_cases() {
         vec![0x41],
         b"short".to_vec(),
         b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_vec(),
-        (0..4096_usize).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect(),
+        (0..4096_usize)
+            .map(|i| ((i * 73 + 19) & 0xFF) as u8)
+            .collect(),
         b"The quick brown fox jumps over the lazy dog. ".repeat(300),
         "日本語テキストの圧縮テスト。高速検索エンジンと軽量インデックスの検証。\n"
             .as_bytes()
             .repeat(200),
         (0..10_000_usize)
-            .map(|i| if i % 17 == 0 { b'\n' } else { b'a' + (i % 26) as u8 })
+            .map(|i| {
+                if i % 17 == 0 {
+                    b'\n'
+                } else {
+                    b'a' + (i % 26) as u8
+                }
+            })
             .collect(),
     ];
     let mut comp = Vec::new();
@@ -65,7 +73,10 @@ fn opt_reg_simd_boundary_parity_all_lengths() {
             buf[mid] = b'Z';
             assert_eq!(simd::memchr(&buf, b'Z'), Some(mid));
             assert_eq!(simd::memrchr(&buf, b'Z'), Some(mid));
-            assert_eq!(simd::memchr_ascii_ci(&buf, b'z'), buf.iter().position(|&b| b.eq_ignore_ascii_case(&b'z')));
+            assert_eq!(
+                simd::memchr_ascii_ci(&buf, b'z'),
+                buf.iter().position(|&b| b.eq_ignore_ascii_case(&b'z'))
+            );
             assert_eq!(
                 simd::count_byte(&buf, b'Z'),
                 buf.iter().filter(|&&b| b == b'Z').count()
@@ -131,7 +142,7 @@ fn opt_reg_content_index_lifecycle_and_semantics() {
     fs::create_dir_all(root.join("src")).unwrap();
     fs::create_dir_all(&store).unwrap();
 
-    let files = vec![
+    let files = [
         (
             "src/alpha.rs",
             "fn compute_score() -> u32 { 42 }\n// UNIQUE_TOKEN_101\n",
@@ -166,7 +177,8 @@ fn opt_reg_content_index_lifecycle_and_semantics() {
     {
         let mut ci = ContentIndex::open(&store).unwrap();
         let gen1 = ci.begin_scan().unwrap();
-        ci.update_batch(gen1, &sources, &extractor, &|| false).unwrap();
+        ci.update_batch(gen1, &sources, &extractor, &|| false)
+            .unwrap();
         let docs = ci.finish_scan(gen1).unwrap();
         assert_eq!(docs, 4);
     }
@@ -317,7 +329,8 @@ fn opt_reg_content_index_lifecycle_and_semantics() {
     });
 
     let gen2 = ci.begin_scan().unwrap();
-    ci.update_batch(gen2, &sources, &extractor, &|| false).unwrap();
+    ci.update_batch(gen2, &sources, &extractor, &|| false)
+        .unwrap();
     let docs2 = ci.finish_scan(gen2).unwrap();
     assert_eq!(docs2, 4);
 
@@ -435,7 +448,9 @@ fn opt_reg_v2_metadata_persistent_and_v3_hyper_oracle_parity() {
     // 2. V2 PersistentIndex
     let _ = publish_generation(&root, &store_v2, 1, 1).unwrap();
     let v2 = load_latest(&root, &store_v2).unwrap();
-    let v2_rare = v2.search_first_batch("EXACT_RARE_ORACLE_987", false).unwrap();
+    let v2_rare = v2
+        .search_first_batch("EXACT_RARE_ORACLE_987", false)
+        .unwrap();
     assert_eq!(v2_rare.hits.len(), expected_rare.len());
     let v2_jp = v2.search_first_batch("給与明細", false).unwrap();
     assert_eq!(v2_jp.hits.len(), expected_jp.len());
@@ -447,11 +462,17 @@ fn opt_reg_v2_metadata_persistent_and_v3_hyper_oracle_parity() {
     assert!(hyp_rep.total_index_bytes > 0);
     let hyp = HyperIndex::open(&root, &hyp_path).unwrap();
 
-    let h_rare = hyp.search_first_batch("EXACT_RARE_ORACLE_987", false).unwrap();
+    let h_rare = hyp
+        .search_first_batch("EXACT_RARE_ORACLE_987", false)
+        .unwrap();
     assert_eq!(h_rare.hits.len(), expected_rare.len());
-    let h_rare_ci = hyp.search_first_batch("exact_rare_oracle_987", false).unwrap();
+    let h_rare_ci = hyp
+        .search_first_batch("exact_rare_oracle_987", false)
+        .unwrap();
     assert_eq!(h_rare_ci.hits.len(), expected_rare.len());
-    let h_rare_cs_miss = hyp.search_first_batch("exact_rare_oracle_987", true).unwrap();
+    let h_rare_cs_miss = hyp
+        .search_first_batch("exact_rare_oracle_987", true)
+        .unwrap();
     assert_eq!(h_rare_cs_miss.hits.len(), 0);
     let h_jp = hyp.search_first_batch("給与明細", false).unwrap();
     assert_eq!(h_jp.hits.len(), expected_jp.len());

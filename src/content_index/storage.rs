@@ -556,12 +556,7 @@ impl IndexState {
         match grams.len() {
             0 => return None,
             1 => {
-                return Some(
-                    postings_map
-                        .get(&grams[0])
-                        .map(|l| l.clone())
-                        .unwrap_or_default(),
-                );
+                return Some(postings_map.get(&grams[0]).cloned().unwrap_or_default());
             }
             2 => {
                 let Some(a) = postings_map.get(&grams[0]).filter(|l| !l.is_empty()) else {

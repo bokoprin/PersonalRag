@@ -144,9 +144,6 @@ impl<'a> BitReader<'a> {
 
     fn read_aligned_bytes(&mut self, len: usize, out: &mut Vec<u8>) -> io::Result<()> {
         self.align_byte();
-        while self.bit_cnt >= 8 && out.len() < out.len() + len {
-            break;
-        }
         // Rewind buffered whole bytes back to byte_pos
         let buffered_bytes = (self.bit_cnt / 8) as usize;
         self.byte_pos -= buffered_bytes;
@@ -386,7 +383,7 @@ fn inflate_zlib(input: &[u8]) -> io::Result<Vec<u8>> {
     }
     let cmf = input[0];
     let flg = input[1];
-    if (cmf & 0x0F) != 8 || (((cmf as u16) * 256 + flg as u16) % 31) != 0 {
+    if (cmf & 0x0F) != 8 || !((cmf as u16) * 256 + flg as u16).is_multiple_of(31) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "bad zlib header",
@@ -511,38 +508,38 @@ fn unescape_xml_into(src: &str, out: &mut String) {
     let bytes = src.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'&' {
-            if let Some(semi) = bytes[i..].iter().position(|&b| b == b';') {
-                let ent = &src[i + 1..i + semi];
-                match ent {
-                    "amp" => out.push('&'),
-                    "lt" => out.push('<'),
-                    "gt" => out.push('>'),
-                    "quot" => out.push('"'),
-                    "apos" => out.push('\''),
-                    _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                        if let Ok(code) = u32::from_str_radix(&ent[2..], 16) {
-                            if let Some(c) = char::from_u32(code) {
-                                out.push(c);
-                            }
-                        }
-                    }
-                    _ if ent.starts_with('#') => {
-                        if let Ok(code) = ent[1..].parse::<u32>() {
-                            if let Some(c) = char::from_u32(code) {
-                                out.push(c);
-                            }
-                        }
-                    }
-                    _ => {
-                        out.push('&');
-                        out.push_str(ent);
-                        out.push(';');
+        if bytes[i] == b'&'
+            && let Some(semi) = bytes[i..].iter().position(|&b| b == b';')
+        {
+            let ent = &src[i + 1..i + semi];
+            match ent {
+                "amp" => out.push('&'),
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "quot" => out.push('"'),
+                "apos" => out.push('\''),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    if let Ok(code) = u32::from_str_radix(&ent[2..], 16)
+                        && let Some(c) = char::from_u32(code)
+                    {
+                        out.push(c);
                     }
                 }
-                i += semi + 1;
-                continue;
+                _ if ent.starts_with('#') => {
+                    if let Ok(code) = ent[1..].parse::<u32>()
+                        && let Some(c) = char::from_u32(code)
+                    {
+                        out.push(c);
+                    }
+                }
+                _ => {
+                    out.push('&');
+                    out.push_str(ent);
+                    out.push(';');
+                }
             }
+            i += semi + 1;
+            continue;
         }
         let ch = src[i..].chars().next().unwrap();
         if ch == '\r' || ch == '\n' {
@@ -633,17 +630,15 @@ fn extract_docx(zip_bytes: &[u8]) -> io::Result<Vec<u8>> {
     entries.sort_by(|a, b| a.name.cmp(b.name));
     let mut out = Vec::new();
     for e in &entries {
-        if e.name == "word/document.xml"
+        if (e.name == "word/document.xml"
             || (e.name.starts_with("word/header") && e.name.ends_with(".xml"))
             || (e.name.starts_with("word/footer") && e.name.ends_with(".xml"))
             || e.name == "word/footnotes.xml"
-            || e.name == "word/endnotes.xml"
+            || e.name == "word/endnotes.xml")
+            && let Ok(raw) = read_zip_entry(zip_bytes, e)
+            && let Ok(xml) = std::str::from_utf8(&raw)
         {
-            if let Ok(raw) = read_zip_entry(zip_bytes, e) {
-                if let Ok(xml) = std::str::from_utf8(&raw) {
-                    extract_xml_paragraphs(xml, "<w:p", "</w:p>", "<w:t", "</w:t>", &mut out);
-                }
-            }
+            extract_xml_paragraphs(xml, "<w:p", "</w:p>", "<w:t", "</w:t>", &mut out);
         }
     }
     Ok(out)
@@ -654,14 +649,12 @@ fn extract_pptx(zip_bytes: &[u8]) -> io::Result<Vec<u8>> {
     entries.sort_by(|a, b| a.name.cmp(b.name));
     let mut out = Vec::new();
     for e in &entries {
-        if (e.name.starts_with("ppt/slides/slide") && e.name.ends_with(".xml"))
-            || (e.name.starts_with("ppt/notesSlides/notesSlide") && e.name.ends_with(".xml"))
+        if ((e.name.starts_with("ppt/slides/slide") && e.name.ends_with(".xml"))
+            || (e.name.starts_with("ppt/notesSlides/notesSlide") && e.name.ends_with(".xml")))
+            && let Ok(raw) = read_zip_entry(zip_bytes, e)
+            && let Ok(xml) = std::str::from_utf8(&raw)
         {
-            if let Ok(raw) = read_zip_entry(zip_bytes, e) {
-                if let Ok(xml) = std::str::from_utf8(&raw) {
-                    extract_xml_paragraphs(xml, "<a:p", "</a:p>", "<a:t", "</a:t>", &mut out);
-                }
-            }
+            extract_xml_paragraphs(xml, "<a:p", "</a:p>", "<a:t", "</a:t>", &mut out);
         }
     }
     Ok(out)
@@ -724,12 +717,11 @@ fn extract_xlsx(zip_bytes: &[u8]) -> io::Result<Vec<u8>> {
     entries.sort_by(|a, b| a.name.cmp(b.name));
     let mut shared_strings = Vec::new();
     for e in &entries {
-        if e.name == "xl/sharedStrings.xml" {
-            if let Ok(raw) = read_zip_entry(zip_bytes, e) {
-                if let Ok(xml) = std::str::from_utf8(&raw) {
-                    shared_strings = parse_xlsx_shared_strings(xml);
-                }
-            }
+        if e.name == "xl/sharedStrings.xml"
+            && let Ok(raw) = read_zip_entry(zip_bytes, e)
+            && let Ok(xml) = std::str::from_utf8(&raw)
+        {
+            shared_strings = parse_xlsx_shared_strings(xml);
         }
     }
 
@@ -776,10 +768,10 @@ fn extract_xlsx(zip_bytes: &[u8]) -> io::Result<Vec<u8>> {
                         cell_buf.push(' ');
                     }
                     if is_shared {
-                        if let Ok(idx) = val.trim().parse::<usize>() {
-                            if let Some(s) = shared_strings.get(idx) {
-                                cell_buf.push_str(s);
-                            }
+                        if let Ok(idx) = val.trim().parse::<usize>()
+                            && let Some(s) = shared_strings.get(idx)
+                        {
+                            cell_buf.push_str(s);
                         }
                     } else {
                         unescape_xml_into(val, &mut cell_buf);

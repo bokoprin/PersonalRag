@@ -99,57 +99,58 @@ impl OwnedIncrementalState {
             });
         }
 
-        if let Some(prev) = self.stack.last() {
-            if prev.is_complete && query.starts_with(&prev.query) {
-                let normalized_query = normalize_str(query, self.case_sensitive);
-                let qbytes = normalized_query.bytes();
-                let q_ascii = simd::is_all_ascii(qbytes);
-                let exact = ExactMatcher::new(qbytes);
-                let mut narrowed = Vec::with_capacity(prev.hits.len());
+        if let Some(prev) = self.stack.last()
+            && prev.is_complete
+            && query.starts_with(&prev.query)
+        {
+            let normalized_query = normalize_str(query, self.case_sensitive);
+            let qbytes = normalized_query.bytes();
+            let q_ascii = simd::is_all_ascii(qbytes);
+            let exact = ExactMatcher::new(qbytes);
+            let mut narrowed = Vec::with_capacity(prev.hits.len());
 
-                for h in &prev.hits {
-                    let raw = h.raw_line.as_bytes();
-                    if q_ascii && simd::is_all_ascii(raw) {
-                        let found = if self.case_sensitive {
-                            simd::memmem_cs(raw, qbytes)
-                        } else {
-                            simd::memmem_ascii_ci(raw, qbytes)
-                        };
-                        if let Some(off) = found {
-                            let mut nh = h.clone();
-                            nh.byte_offset_in_line = off as u32;
-                            narrowed.push(nh);
-                        }
+            for h in &prev.hits {
+                let raw = h.raw_line.as_bytes();
+                if q_ascii && simd::is_all_ascii(raw) {
+                    let found = if self.case_sensitive {
+                        simd::memmem_cs(raw, qbytes)
                     } else {
-                        let norm = normalize_utf8(raw, self.case_sensitive);
-                        let hay = norm.as_ref().map(|n| n.bytes()).unwrap_or(raw);
-                        if let Some(pos) = exact.find_all(hay).into_iter().next() {
-                            let mut nh = h.clone();
-                            nh.byte_offset_in_line = norm
-                                .as_ref()
-                                .map(|n| n.origin_at(pos))
-                                .unwrap_or(pos as u32);
-                            narrowed.push(nh);
-                        }
+                        simd::memmem_ascii_ci(raw, qbytes)
+                    };
+                    if let Some(off) = found {
+                        let mut nh = h.clone();
+                        nh.byte_offset_in_line = off as u32;
+                        narrowed.push(nh);
+                    }
+                } else {
+                    let norm = normalize_utf8(raw, self.case_sensitive);
+                    let hay = norm.as_ref().map(|n| n.bytes()).unwrap_or(raw);
+                    if let Some(pos) = exact.find_all(hay).next() {
+                        let mut nh = h.clone();
+                        nh.byte_offset_in_line = norm
+                            .as_ref()
+                            .map(|n| n.origin_at(pos))
+                            .unwrap_or(pos as u32);
+                        narrowed.push(nh);
                     }
                 }
-
-                self.stack.push(IncrementalFrame {
-                    query: query.to_string(),
-                    hits: narrowed.clone(),
-                    is_complete: true,
-                    candidate_blocks: 0,
-                });
-                return Ok(IncrementalUpdate {
-                    query: query.to_string(),
-                    hits: narrowed,
-                    is_complete: true,
-                    used_prefix_narrowing: true,
-                    used_history_cache: false,
-                    candidate_blocks: 0,
-                    elapsed: t0.elapsed(),
-                });
             }
+
+            self.stack.push(IncrementalFrame {
+                query: query.to_string(),
+                hits: narrowed.clone(),
+                is_complete: true,
+                candidate_blocks: 0,
+            });
+            return Ok(IncrementalUpdate {
+                query: query.to_string(),
+                hits: narrowed,
+                is_complete: true,
+                used_prefix_narrowing: true,
+                used_history_cache: false,
+                candidate_blocks: 0,
+                elapsed: t0.elapsed(),
+            });
         }
 
         while let Some(top) = self.stack.last() {
@@ -252,7 +253,8 @@ impl OwnedIncrementalState {
                         doc_holder = index.get_doc_bytes_at(sp.file_id, rel_path, entry.kind)?;
                         doc_holder.as_slice()
                     } else if override_path.is_some() {
-                        mmap_holder = MmapSlice::Owned(index.get_plain_mmap_at(sp.file_id, rel_path)?);
+                        mmap_holder =
+                            MmapSlice::Owned(index.get_plain_mmap_at(sp.file_id, rel_path)?);
                         mmap_holder.as_slice()
                     } else {
                         mmap_holder = index.get_plain_mmap_base(sp.file_id, rel_path)?;

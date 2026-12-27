@@ -46,7 +46,6 @@ pub struct ContentProgress {
     pub skipped: usize,
 }
 
-
 #[inline]
 fn split_parent_name(full: &str) -> (&str, &str) {
     let trimmed = full.trim_end_matches(['/', '\\']);
@@ -55,7 +54,11 @@ fn split_parent_name(full: &str) -> (&str, &str) {
     }
     match trimmed.rfind(['/', '\\']) {
         Some(pos) => {
-            let parent = if pos == 0 { &trimmed[..1] } else { &trimmed[..pos] };
+            let parent = if pos == 0 {
+                &trimmed[..1]
+            } else {
+                &trimmed[..pos]
+            };
             (parent, &trimmed[pos + 1..])
         }
         None => ("", trimmed),
@@ -193,7 +196,8 @@ impl ContentIndex {
                 body_grams_arena: Vec<u64>,
             }
             let chunk_size = to_index.len().div_ceil(workers);
-            let mut results: Vec<WorkerBatch> = (0..workers).map(|_| WorkerBatch::default()).collect();
+            let mut results: Vec<WorkerBatch> =
+                (0..workers).map(|_| WorkerBatch::default()).collect();
             std::thread::scope(|scope| {
                 for (chunk, out_slot) in to_index.chunks_mut(chunk_size).zip(results.iter_mut()) {
                     scope.spawn(move || {

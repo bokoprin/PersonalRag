@@ -1,6 +1,6 @@
 use super::{
-    AdaptiveGlobalPresence, GLOBAL_TRIGRAM_WORDS,
-    is_byte_preserving_fast_path, normalize_str, stable_mix64,
+    AdaptiveGlobalPresence, GLOBAL_TRIGRAM_WORDS, is_byte_preserving_fast_path, normalize_str,
+    stable_mix64,
 };
 use crate::persistent::crc64_ecma;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -143,7 +143,10 @@ struct MetadataCompressedAnchors {
 }
 
 impl MetadataCompressedAnchors {
-    fn from_postings<S: std::hash::BuildHasher>(postings: HashMap<u64, Vec<u32>, S>, budget: usize) -> Self {
+    fn from_postings<S: std::hash::BuildHasher>(
+        postings: HashMap<u64, Vec<u32>, S>,
+        budget: usize,
+    ) -> Self {
         let mut candidates = postings
             .into_iter()
             .filter(|(_, values)| !values.is_empty() && values.len() <= METADATA_RARE_MAX_DF)
@@ -347,9 +350,7 @@ impl From<io::Error> for MetadataError {
 
 impl MetadataIndex {
     pub fn build(records: Vec<MetadataRecord>) -> Result<Self, MetadataError> {
-        let strictly_increasing = records
-            .windows(2)
-            .all(|w| w[0].file_id < w[1].file_id);
+        let strictly_increasing = records.windows(2).all(|w| w[0].file_id < w[1].file_id);
         if !strictly_increasing {
             let mut seen: HashSet<u64, crate::content_index::storage::FxBuildHasher> =
                 HashSet::with_capacity_and_hasher(records.len(), Default::default());
@@ -736,9 +737,8 @@ fn normalize_metadata_query(query: &str, case_sensitive: bool) -> PreparedQuery 
     let pure_cjk_exact = !exact.is_empty()
         && !crate::simd::is_all_ascii(&exact)
         && std::str::from_utf8(&exact).is_ok_and(|qs| {
-            qs.chars().all(|c| {
-                matches!(c as u32, 0x3000..=0x303F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF)
-            })
+            qs.chars()
+                .all(|c| matches!(c as u32, 0x3000..=0x303F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF))
         });
     PreparedQuery {
         exact,
@@ -772,7 +772,11 @@ fn build_field_index_arena(records: &[MetadataRecord], full_path: bool) -> Metad
             if full_path {
                 arena.reserve(bytes.len());
                 for &b in bytes {
-                    arena.push(if b == b'\\' { b'/' } else { b.to_ascii_lowercase() });
+                    arena.push(if b == b'\\' {
+                        b'/'
+                    } else {
+                        b.to_ascii_lowercase()
+                    });
                 }
             } else {
                 arena.extend(bytes.iter().map(|b| b.to_ascii_lowercase()));
@@ -806,7 +810,11 @@ fn metadata_folded_text(record: &MetadataRecord, full_path: bool) -> Option<Vec<
         let mut out = Vec::with_capacity(bytes.len());
         if full_path {
             for &b in bytes {
-                out.push(if b == b'\\' { b'/' } else { b.to_ascii_lowercase() });
+                out.push(if b == b'\\' {
+                    b'/'
+                } else {
+                    b.to_ascii_lowercase()
+                });
             }
         } else {
             crate::simd::fold_ascii_lower_into(bytes, &mut out);
@@ -1087,26 +1095,25 @@ impl MetadataFieldIndex {
             if !self.q3_presence.contains(gram) {
                 return CandidateChoice::Absent;
             }
-            if let Some(rec) = self.q3_anchors.lookup_record(gram as u64) {
-                if best.as_ref().is_none_or(|(_, cur, _)| rec.df < cur.df) {
-                    best = Some((false, rec, 3));
-                }
+            if let Some(rec) = self.q3_anchors.lookup_record(gram as u64)
+                && best.as_ref().is_none_or(|(_, cur, _)| rec.df < cur.df)
+            {
+                best = Some((false, rec, 3));
             }
         }
         if query.len() >= 4 {
-            let mut w4 = ((query[0] as u64) << 8)
-                | ((query[1] as u64) << 16)
-                | ((query[2] as u64) << 24);
+            let mut w4 =
+                ((query[0] as u64) << 8) | ((query[1] as u64) << 16) | ((query[2] as u64) << 24);
             for &b in &query[3..] {
                 w4 = (w4 >> 8) | ((b as u64) << 24);
                 let key = (4_u64 << 56) | w4;
                 if !self.q45_bloom.might_contain(key) {
                     return CandidateChoice::Absent;
                 }
-                if let Some(rec) = self.q45_anchors.lookup_record(key) {
-                    if best.as_ref().is_none_or(|(_, cur, _)| rec.df < cur.df) {
-                        best = Some((true, rec, 4));
-                    }
+                if let Some(rec) = self.q45_anchors.lookup_record(key)
+                    && best.as_ref().is_none_or(|(_, cur, _)| rec.df < cur.df)
+                {
+                    best = Some((true, rec, 4));
                 }
             }
         }
@@ -1121,10 +1128,10 @@ impl MetadataFieldIndex {
                 if !self.q45_bloom.might_contain(key) {
                     return CandidateChoice::Absent;
                 }
-                if let Some(rec) = self.q45_anchors.lookup_record(key) {
-                    if best.as_ref().is_none_or(|(_, cur, _)| rec.df < cur.df) {
-                        best = Some((true, rec, 5));
-                    }
+                if let Some(rec) = self.q45_anchors.lookup_record(key)
+                    && best.as_ref().is_none_or(|(_, cur, _)| rec.df < cur.df)
+                {
+                    best = Some((true, rec, 5));
                 }
             }
         }
@@ -1247,9 +1254,8 @@ fn unique_q3_into(bytes: &[u8], values: &mut Vec<u32>) {
 fn unique_q45_into(bytes: &[u8], values: &mut Vec<u64>) {
     values.clear();
     if bytes.len() >= 4 {
-        let mut w4 = ((bytes[0] as u64) << 8)
-            | ((bytes[1] as u64) << 16)
-            | ((bytes[2] as u64) << 24);
+        let mut w4 =
+            ((bytes[0] as u64) << 8) | ((bytes[1] as u64) << 16) | ((bytes[2] as u64) << 24);
         for &b in &bytes[3..] {
             w4 = (w4 >> 8) | ((b as u64) << 24);
             values.push((4_u64 << 56) | w4);
@@ -1270,7 +1276,6 @@ fn unique_q45_into(bytes: &[u8], values: &mut Vec<u64>) {
         values.dedup();
     }
 }
-
 
 fn select_smaller_owned(best: &mut Option<(Vec<u32>, u8)>, postings: Vec<u32>, width: u8) {
     if best

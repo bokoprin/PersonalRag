@@ -698,9 +698,8 @@ fn collect_block_higher_keys(
     for unit_id in &block.unit_ids {
         let bytes = &corpus.units[*unit_id].folded;
         if bytes.len() >= 4 {
-            let mut w4 = ((bytes[0] as u64) << 8)
-                | ((bytes[1] as u64) << 16)
-                | ((bytes[2] as u64) << 24);
+            let mut w4 =
+                ((bytes[0] as u64) << 8) | ((bytes[1] as u64) << 16) | ((bytes[2] as u64) << 24);
             for &b in &bytes[3..] {
                 w4 = (w4 >> 8) | ((b as u64) << 24);
                 scratch.insert((4_u64 << 56) | w4);
@@ -889,8 +888,7 @@ impl PrototypeIndex {
         let mut unigram = vec![0_u64; 256 * words_per_bitmap];
         let mut bigram = vec![0_u64; 65_536 * words_per_bitmap];
         let mut global_trigram_presence = vec![0_u64; GLOBAL_TRIGRAM_WORDS];
-        let mut trigram_df =
-            crate::content_index::storage::FxHashMap::<u32, u8>::default();
+        let mut trigram_df = crate::content_index::storage::FxHashMap::<u32, u8>::default();
         trigram_df.reserve(65_536);
         let mut block_trigrams = Vec::with_capacity(block_count);
         let mut tri_scratch =

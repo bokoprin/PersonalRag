@@ -305,10 +305,11 @@ impl GuiSearchSession {
                     if track_old && track_new {
                         match self.index.apply_rename(&old_norm, &new_norm) {
                             Ok(true) => any_changed = true,
-                            Ok(false) if self.root.join(&new_norm).is_file() => {
-                                if self.index.apply_create(&new_norm).is_ok() {
-                                    any_changed = true;
-                                }
+                            Ok(false)
+                                if self.root.join(&new_norm).is_file()
+                                    && self.index.apply_create(&new_norm).is_ok() =>
+                            {
+                                any_changed = true;
                             }
                             _ => {}
                         }

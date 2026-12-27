@@ -1013,7 +1013,11 @@ pub fn build_and_publish_hyper(
 // ---------------------------------------------------------------------------
 
 #[inline]
-pub(super) fn compute_span_sub_window(span_bytes: &[u8], blk_off: usize, sub: u8) -> Option<(usize, usize)> {
+pub(super) fn compute_span_sub_window(
+    span_bytes: &[u8],
+    blk_off: usize,
+    sub: u8,
+) -> Option<(usize, usize)> {
     if sub == SUB_FULL_BLOCK {
         return Some((0, span_bytes.len()));
     }
