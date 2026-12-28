@@ -1,0 +1,164 @@
+=== HEAD ===
+ca00fa268961b1eec7632ae97aa674ea13037b99
+=== TREE ===
+1e5d5c82a6a2ab2c8245a965e001a3f7b5687d24
+=== STATUS ===
+?? reports/
+(end)
+=== DIFF GUARD (src/Cargo) ===
+M	Cargo.lock
+M	Cargo.toml
+A	src/bin/e2e_perf_bench.rs
+A	src/bin/hyper_bench.rs
+M	src/bin/personalrag_gui.rs
+A	src/bin/personalrag_gui/scan.rs
+A	src/content_index/codec.rs
+A	src/content_index/compress.rs
+A	src/content_index/decoder.rs
+A	src/content_index/mod.rs
+A	src/content_index/query.rs
+A	src/content_index/scan.rs
+A	src/content_index/search.rs
+A	src/content_index/storage.rs
+A	src/governor.rs
+M	src/gui.rs
+A	src/hash.rs
+A	src/hyper/codec.rs
+A	src/hyper/incremental.rs
+A	src/hyper/ingest.rs
+A	src/hyper/mmap.rs
+A	src/hyper/mod.rs
+A	src/hyper/search.rs
+A	src/hyper_doc.rs
+M	src/lib.rs
+M	src/metadata.rs
+M	src/pattern.rs
+M	src/persistent.rs
+A	src/simd.rs
+M	src/unicode.rs
+M	src/usn.rs
+M	src/windows_watch.rs
+=== MANIFEST ===
+      1 ./.gitattributes: OK
+      1 ./.gitignore: OK
+      1 ./AGENTS.md: OK
+      1 ./Cargo.lock: OK
+      1 ./Cargo.toml: OK
+      1 ./DEVELOPMENT_RULES.md: OK
+      1 ./OPTIMIZATION_LOG.md: OK
+      1 ./P0_RESULT_2026-08-28.md: OK
+      1 ./README.md: OK
+      1 ./STEP12_CONTENT_SEARCH_CANONICAL_2026-08-28.md: OK
+      1 ./STEP2_PERSISTENT_Q45_INTEGRATION_2026-08-28.md: OK
+      1 ./STEP2_Q45_FILTER_VERIFIER_WAVE_2026-08-28.md: OK
+      1 ./STEP3_METADATA_INDEX_CANONICAL_2026-08-28.md: OK
+      1 ./STEP4_INCREMENTAL_INDEX_CANONICAL_2026-08-29.md: OK
+      1 ./STEP5_DOCUMENT_EXTRACTION_CANONICAL_2026-08-29.md: OK
+      1 ./STEP6_GUI_CANONICAL_2026-08-29.md: OK
+      1 ./STEP7_FINAL_STABILIZATION_CANONICAL_2026-08-30.md: OK
+      1 ./STEP7_LAST_TWO_FIX_CANONICAL_2026-08-30.md: OK
+      1 ./STEP7_STABILIZATION_CANONICAL_2026-08-29.md: OK
+      1 ./STEP7_WINDOWS_FINAL_RETEST_CODEX_2026-08-30.md: OK
+      1 ./STEP7_WINDOWS_RETEST_CODEX_2026-08-29.md: OK
+      1 ./STEP7_WINDOWS_TARGETED_CLOSURE_CODEX_2026-08-30.md: OK
+      1 ./docs/PERFORMANCE_SLO.md: OK
+      1 ./docs/V2_DOCUMENT_EXTRACTION.md: OK
+      1 ./docs/V2_GUI.md: OK
+      1 ./docs/V2_INCREMENTAL_INDEX.md: OK
+      1 ./docs/V2_METADATA_INDEX.md: OK
+      1 ./docs/V2_PERSISTENT_FORMAT.md: OK
+      1 ./docs/V2_PRODUCT_LIFECYCLE.md: OK
+      1 ./docs/V2_SEARCH_ARCHITECTURE.md: OK
+      1 ./docs/V2_SEARCH_SEMANTICS.md: OK
+      1 ./docs/V2_SEARCH_SEMANTICS_FROZEN_STEP1.md: OK
+      1 ./evidence/controlled-4mib-affinity.txt: OK
+      1 ./evidence/controlled-96mib-affinity.txt: OK
+      1 ./evidence/q45-wave/baseline-96mib-before.txt: OK
+      1 ./evidence/q45-wave/final-96mib-q45.txt: OK
+      1 ./evidence/q45-wave/scale-256mib-cd.txt: OK
+      1 ./evidence/q45-wave/small-4mib-d.txt: OK
+      1 ./evidence/q45-wave/verifier-after-same-96mib.txt: OK
+      1 ./evidence/step12-final/persistent-256mib-final.txt: OK
+      1 ./evidence/step12-final/persistent-4mib-final.txt: OK
+      1 ./evidence/step12-final/persistent-96mib-final.txt: OK
+      1 ./evidence/step2-persistent-q45/persistent-256mib-affinity.txt: OK
+      1 ./evidence/step2-persistent-q45/persistent-96mib-affinity.txt: OK
+      1 ./evidence/step3-metadata/metadata-100k-seal.txt: OK
+      1 ./evidence/step3-metadata/metadata-1m-load-seal.txt: OK
+      1 ./evidence/step3-metadata/metadata-1m-seal.txt: OK
+      1 ./evidence/step4-incremental/crash-restart-final.txt: OK
+      1 ./evidence/step4-incremental/crash-restart.txt: OK
+      1 ./evidence/step4-incremental/full-regression-final.txt: OK
+      1 ./evidence/step4-incremental/full-regression.txt: OK
+      1 ./evidence/step4-incremental/storm-1m-final.time.txt: OK
+      1 ./evidence/step4-incremental/storm-1m-final.txt: OK
+      1 ./evidence/step4-incremental/storm-1m.time.txt: OK
+      1 ./evidence/step4-incremental/storm-1m.txt: OK
+      1 ./evidence/step4-incremental/windows-usn-typecheck-final.txt: OK
+      1 ./evidence/step5-document/document-focused-final.txt: OK
+      1 ./evidence/step5-document/full-regression-final.txt: OK
+      1 ./evidence/step6-gui/full-regression-final.txt: OK
+      1 ./evidence/step6-gui/gui-focused-final.txt: OK
+      1 ./evidence/step6-gui/release-final.txt: OK
+      1 ./evidence/step7-final-stabilization/final-summary.txt: OK
+      1 ./evidence/step7-last-two/final-summary.txt: OK
+      1 ./evidence/step7-stabilization/final-gate-summary.txt: OK
+      1 ./evidence/step7-stabilization/full-regression-final.txt: OK
+      1 ./evidence/step7-stabilization/local-gate-final.txt: OK
+      1 ./rust-toolchain.toml: OK
+      1 ./src/bin/e2e_perf_bench.rs: FAILED
+      1 ./src/bin/hyper_bench.rs: OK
+      1 ./src/bin/incremental_storm_bench.rs: OK
+      1 ./src/bin/metadata_bench.rs: OK
+      1 ./src/bin/persistent_bench.rs: OK
+      1 ./src/bin/personalrag_gui.rs: OK
+      1 ./src/bin/personalrag_gui/scan.rs: FAILED
+      1 ./src/bin/personalrag_indexer.rs: OK
+      1 ./src/content_index/codec.rs: FAILED
+      1 ./src/content_index/compress.rs: FAILED
+      1 ./src/content_index/decoder.rs: OK
+      1 ./src/content_index/mod.rs: FAILED
+      1 ./src/content_index/query.rs: FAILED
+      1 ./src/content_index/storage.rs: FAILED
+      1 ./src/extraction.rs: OK
+      1 ./src/governor.rs: FAILED
+      1 ./src/gui.rs: FAILED
+      1 ./src/hyper/codec.rs: OK
+      1 ./src/hyper/incremental.rs: FAILED
+      1 ./src/hyper/ingest.rs: FAILED
+      1 ./src/hyper/mmap.rs: FAILED
+      1 ./src/hyper/mod.rs: FAILED
+      1 ./src/hyper/search.rs: FAILED
+      1 ./src/hyper_doc.rs: FAILED
+      1 ./src/incremental.rs: OK
+      1 ./src/lib.rs: FAILED
+      1 ./src/main.rs: OK
+      1 ./src/metadata.rs: FAILED
+      1 ./src/pattern.rs: FAILED
+      1 ./src/persistent.rs: FAILED
+      1 ./src/product.rs: OK
+      1 ./src/simd.rs: FAILED
+      1 ./src/unicode.rs: OK
+      1 ./src/unicode_tables.rs: OK
+      1 ./src/usn.rs: FAILED
+      1 ./src/windows_usn.rs: OK
+      1 ./src/windows_watch.rs: FAILED
+      1 ./tests/comprehensive_regression.rs: OK
+      1 ./tests/document_extraction.rs: OK
+      1 ./tests/gui_search.rs: OK
+      1 ./tests/hyper_index.rs: OK
+      1 ./tests/incremental_index.rs: OK
+      1 ./tests/metadata_index.rs: OK
+      1 ./tests/optimization_regression.rs: FAILED
+      1 ./tests/p0_search.rs: OK
+      1 ./tests/persistent_index.rs: OK
+      1 ./tests/product_lifecycle.rs: OK
+      1 ./tests/search_semantics.rs: OK
+      1 ./tests/unicode_oracle_vectors.txt: OK
+      1 ./tests/windows_document_helper.rs: OK
+      1 ./tests/windows_watch.rs: OK
+      1 ./tools/generate_unicode_oracle_vectors.py: OK
+      1 ./tools/generate_unicode_tables.py: OK
+      1 ./tools/measure_product_capacity.ps1: OK
+      1 ./tools/setup_windows_helpers.ps1: OK
+      1 ./tools/verify_source_manifest.ps1: OK

@@ -1,0 +1,43 @@
+Step 7 targeted closure commands — 20261228-124404
+Machine: user's real native Windows machine (via WSL interop to
+Windows PowerShell 5.1, powershell.exe)
+Clone: C:\Temp\PersonalRag-Step7-Closure
+
+1. Fresh clone
+   git clone https://github.com/bokoprin/PersonalRag.git /mnt/c/Temp/PersonalRag-Step7-Closure
+   cd /mnt/c/Temp/PersonalRag-Step7-Closure
+   git switch main
+   git pull --ff-only origin main          -> Already up to date
+   git rev-parse HEAD                      -> ca00fa268961b1eec7632ae97aa674ea13037b99
+   git rev-parse HEAD^{tree}               -> 1e5d5c82a6a2ab2c8245a965e001a3f7b5687d24
+   git status --porcelain                  -> (empty, clean)
+
+2. Source manifest
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\verify_source_manifest.ps1
+     -> exit=1, Get-FileHash CommandNotFoundException
+   sha256sum -c SOURCE_MANIFEST.sha256
+     -> 100 OK, 23 FAILED (Steps 0-6 changed files)
+
+3. Product-source diff guard
+   git diff --name-status a33a32a81a344cdbdeee14431fe71a159afe2471..HEAD
+     -> extensive unexpected src/ and Cargo changes (see REPORT)
+   STOP: TARGETED_RETEST_INVALID
+
+4. Post-deletion re-verification (fresh clone)
+   cargo fmt -- --check                       -> PASS
+   cargo clippy --offline --locked --all-targets -- -D warnings
+     -> FAIL: 3 unused-import errors, src/content_index/mod.rs:147-149
+   cargo test --offline --locked --lib        -> 34 passed, 0 failed
+
+5. Toolchain / helpers
+   rustc --version -> 1.97.1 ; cargo --version -> 1.97.1 ; git --version -> 2.43.0
+   personalrag-v2-indexer.exe helpers -> pdftotext 25.07.0, bsdtar 3.8.9, zstd 1.5.7
+   where.exe zip -> not found (exit 1)
+
+6. NOT EXECUTED (diff guard stop)
+   cargo build --offline --locked --release
+   cargo test --offline --locked
+   cargo test --offline --locked --test document_extraction -- --nocapture
+   cargo test --offline --locked --test windows_document_helper -- --nocapture
+   powershell.exe ... tools\measure_product_capacity.ps1 -MiB "4,96,256"
+   powershell.exe ... tools\measure_product_capacity.ps1 -MiB "496256"
